@@ -1,33 +1,25 @@
-// bc4 "fast" encoder — f16 variant (requires the shader-f16 feature).
+// bc4 encoder — f16 variant (requires the shader-f16 feature). The f32
+// fallback bc4.wgsl is the same text with `h` aliased to f32.
 // One BC4 (RGTC1) block per 4×4 tile, from the source's R channel: the
-// single-channel half of bc5_fast_f16.wgsl — same seed, same refit, same
-// offset round, so a BC4 block is byte-identical to the R half of the BC5
-// block for the same texels. See that file for the full notes and
-// measurements; in short:
+// single-channel half of bc5_fast_f16.wgsl, so a BC4 block is
+// byte-identical to the R half of the BC5 block for the same texels. That
+// file documents the design and the measurements; in short:
 //
 //   • The 8-entry palette in 6-interpolation mode is colinear and evenly
-//     spaced from r0 to r1, so the nearest entry is the rounded projection
-//     of v onto the r0→r1 axis.
-//   • Math runs in the exact-integer [0,255] f16 domain.
+//     spaced, so the kernel works on levels 0..7 (level 0 = red0).
+//   • Three linear maps from the block's range to levels are scored in
+//     closed form — least-squares line plus the cost of rounding its end
+//     points — and the best one's end points are kept.
+//   • Spans ≤ 7 (incl. flat blocks) are lossless.
 //   • The 16 texel reads are 4 textureGather fetches for interior blocks;
 //     blocks straddling the source edge of a non-multiple-of-4 image use
 //     clamped per-texel loads (the upload pads the texture with zeros).
-//   • SEED: endpoints at the extremes, pass-1 levels assigned against that
-//     range inset by ~5.5/256 of the span (scale ×7.3125/7, offset 11/32).
-//     Spans ≤ 7 (incl. flat blocks) seed a 7-wide window instead, whose
-//     levels land on every integer the block holds: lossless.
-//   • Pass 1 accumulates the moments ΣL, ΣL², Σd, ΣL·d (d = v − r0); the
-//     refit is the least-squares line through those levels, accepted
-//     whenever it stays in 6-interpolation mode.
-//   • Pass 2 derives the shipped levels against the refit endpoints, then
-//     an offset round shifts both endpoints by the rounded mean residual.
-//   • 3-bit indices are packed as float (Σ L·8^k, exact below 2^24) and
-//     mapped level → BC4 index with SWAR bit tricks.
 //
 // The host selects this module only when the device reports shader-f16,
 // falling back to bc4.wgsl otherwise.
 enable f16;
 alias h = f16;
+alias h2 = vec2<f16>;
 alias h4 = vec4<f16>;
 struct Params { blocks_x: u32, blocks_y: u32, width: u32, height: u32, y0: u32, };
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
@@ -40,18 +32,24 @@ struct Params { blocks_x: u32, blocks_y: u32, width: u32, height: u32, y0: u32, 
 // SATURATING conversion (compares + selects around the convert).
 const MAGIC = 8388608.0;
 const MAGIC_BITS = 0x4B000000u;
-fn fu(x: f32) -> u32 {
-  return bitcast<u32>(x + MAGIC) ^ MAGIC_BITS;
+fn fu2(x: vec2<f32>) -> vec2<u32> { return bitcast<vec2<u32>>(x + MAGIC) ^ vec2<u32>(MAGIC_BITS); }
+fn fu4(x: vec4<f32>) -> vec4<u32> { return bitcast<vec4<u32>>(x + MAGIC) ^ vec4<u32>(MAGIC_BITS); }
+
+// Horizontal sum of one quad, and maximum of a block given as four quads.
+fn hsum(v: h4) -> h { return (v.x + v.y) + (v.z + v.w); }
+fn bmax(a: h4, b: h4, c: h4, d: h4) -> h {
+  let m = max(max(a, b), max(c, d));
+  return max(max(m.x, m.y), max(m.z, m.w));
 }
 
-// Edge blocks: one quad's R from four clamped texel loads, in gather order
+// Edge blocks: one 2×2 quad from four clamped texel loads, in gather order
 // (x=(0,1) y=(1,1) z=(1,0) w=(0,0)).
-fn load_quad(qo: vec2<i32>, mx: vec2<i32>) -> vec4<f32> {
-  return vec4<f32>(
-    textureLoad(src_tex, min(qo + vec2<i32>(0, 1), mx), 0).r,
-    textureLoad(src_tex, min(qo + vec2<i32>(1, 1), mx), 0).r,
-    textureLoad(src_tex, min(qo + vec2<i32>(1, 0), mx), 0).r,
-    textureLoad(src_tex, min(qo, mx), 0).r);
+fn load_quad(p: vec2<i32>, mx: vec2<i32>) -> h4 {
+  let x = textureLoad(src_tex, min(p + vec2<i32>(0, 1), mx), 0).r;
+  let y = textureLoad(src_tex, min(p + vec2<i32>(1, 1), mx), 0).r;
+  let z = textureLoad(src_tex, min(p + vec2<i32>(1, 0), mx), 0).r;
+  let w = textureLoad(src_tex, min(p, mx), 0).r;
+  return h4(vec4<f32>(x, y, z, w) * 255.0);
 }
 
 // 8 packed 3-bit levels → BC4 indices (0→0, 7→1, L→L+1 otherwise).
@@ -60,9 +58,64 @@ fn lvl_to_idx(x: u32) -> u32 {
   return y ^ (~((y >> 1u) | (y >> 2u)) & 0x249249u);
 }
 
-// Per-quad pixel weights 8^k (gather order x,y,z,w = (0,1),(1,1),(1,0),(0,0)).
-const W0 = vec4<f32>(4096.0, 32768.0, 8.0, 1.0);
-const W1 = vec4<f32>(262144.0, 2097152.0, 512.0, 64.0);
+// One candidate: levels L = floor(d·k + o), the least-squares line d ≈ e0 +
+// s·L through them, its end points rounded to integers (q0 = hi − red0,
+// q1 = hi − red1), and the block error (less the constant Σ(d − m)²).
+struct Fit { cost: f32, q0: f32, q1: f32 };
+fn trial(d0: h4, d1: h4, d2: h4, d3: h4, m: f32, hi: f32, k: h, o: h) -> Fit {
+  let l0 = floor(d0 * k + o); let l1 = floor(d1 * k + o);
+  let l2 = floor(d2 * k + o); let l3 = floor(d3 * k + o);
+  let sL = f32(hsum(l0 + l1 + l2 + l3));
+  let sLL = f32(hsum(l0 * l0 + l1 * l1 + l2 * l2 + l3 * l3));
+  let ld = vec4<f32>(l0 * d0 + l1 * d1 + l2 * d2 + l3 * d3);
+  let cov = (ld.x + ld.y) + (ld.z + ld.w) - sL * m;
+  // All texels on one level (flat block): cov = 0, both ends at the mean.
+  let s = cov / max(sLL - sL * sL * (1.0 / 16.0), 0.5);
+  let e0 = m - s * sL * (1.0 / 16.0);
+  let e1 = e0 + s * 7.0;
+  let q0 = max(floor(e0 + 0.5), hi - 255.0);
+  let x = q0 - e0;
+  let q1 = min(floor(e1 - x * 0.4 + 0.5), hi);
+  let y = q1 - e1;
+  return Fit((x * x + y * y + 0.8 * x * y) * 5.7 - s * cov, q0, q1);
+}
+fn better(p: Fit, q: Fit) -> Fit {
+  let c = q.cost < p.cost;
+  return Fit(select(p.cost, q.cost, c), select(p.q0, q.q0, c), select(p.q1, q.q1, c));
+}
+
+// One quad's levels as two half-rows of 3-bit fields: x = texels (0,0)
+// (1,0), y = (0,1) (1,1).
+fn half_rows(l: h4) -> vec2<f32> { return vec2<f32>(h2(l.w + l.z * h(8.0), l.x + l.y * h(8.0))); }
+
+// One BC4 block from 16 values in [0, 255], given as four quads.
+fn encode_channel(v0: h4, v1: h4, v2: h4, v3: h4) -> vec2<u32> {
+  let hi = max(bmax(v0, v1, v2, v3), h(7.0));
+  let d0 = hi - v0; let d1 = hi - v1; let d2 = hi - v2; let d3 = hi - v3;
+  let r = bmax(d0, d1, d2, d3);
+  let m = ((f32(hsum(d0)) + f32(hsum(d1))) + (f32(hsum(d2)) + f32(hsum(d3)))) * (1.0 / 16.0);
+  let top = f32(hi);
+  let ir = h(1.0) / max(r, h(1.0));
+  // Candidate maps (see header), as slope and offset + ½. Up to 7.34 + ½ and
+  // down to −0.31 + ½, so no level needs a clamp.
+  let exact = r < h(7.5);
+  var f = trial(d0, d1, d2, d3, m, top, select(h(7.32) * ir, h(1.0), exact), select(h(0.52), h(0.5), exact));
+  f = better(f, trial(d0, d1, d2, d3, m, top, h(7.37) * ir, h(0.19)));
+  f = better(f, trial(d0, d1, d2, d3, m, top, h(6.42) * ir, h(0.28)));
+
+  // Nearest levels, packed as 3-bit fields in float (12 bits per half row).
+  let k = h(1.0 / max(f.q1 - f.q0, 1.0));
+  let o = -h(f.q0) * k;
+  let l0 = floor(saturate(d0 * k + o) * h(7.0) + h(0.5));
+  let l1 = floor(saturate(d1 * k + o) * h(7.0) + h(0.5));
+  let l2 = floor(saturate(d2 * k + o) * h(7.0) + h(0.5));
+  let l3 = floor(saturate(d3 * k + o) * h(7.0) + h(0.5));
+  let w = fu4(vec4<f32>(half_rows(l0), half_rows(l2)) + vec4<f32>(half_rows(l1), half_rows(l3)) * 64.0);
+  let ia = lvl_to_idx(w.x | (w.y << 12u));
+  let ib = lvl_to_idx(w.z | (w.w << 12u));
+  let e = fu2(vec2<f32>(top - f.q0, top - f.q1));
+  return vec2<u32>(e.x | (e.y << 8u) | (ia << 16u), (ia >> 16u) | (ib << 8u));
+}
 
 @compute @workgroup_size(8, 8, 1)
 fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
@@ -72,87 +125,25 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
   let bi = gid.y * params.blocks_x + gid.x;
   let base = vec2<i32>(i32(gid.x) * 4, i32(gid.y) * 4);
 
-  // Load 4×4 R as quad-major vec4s in gather order: component w=(0,0)
-  // z=(1,0) x=(0,1) y=(1,1) of quad q = (x ≥ 2) + 2·(y ≥ 2). ×255 then f16
-  // lands every value on an exact integer.
-  var v: array<h4, 4>;
+  // The block as four quads in gather order. Interior blocks gather at the
+  // point between each quad's texel centres, normalised by the PHYSICAL
+  // (padded) texture size; blocks straddling the source edge clamp instead.
+  var r0: h4; var r1: h4; var r2: h4; var r3: h4;
   if (u32(base.x) + 4u <= params.width && u32(base.y) + 4u <= params.height) {
-    let cc = (vec2<f32>(base) + 1.0) / vec2<f32>(textureDimensions(src_tex));
-    v[0] = h4(textureGather(0, src_tex, smp, cc) * 255.0);
-    v[1] = h4(textureGather(0, src_tex, smp, cc, vec2<i32>(2, 0)) * 255.0);
-    v[2] = h4(textureGather(0, src_tex, smp, cc, vec2<i32>(0, 2)) * 255.0);
-    v[3] = h4(textureGather(0, src_tex, smp, cc, vec2<i32>(2, 2)) * 255.0);
+    let uv = (vec2<f32>(base) + 1.0) / vec2<f32>(textureDimensions(src_tex));
+    r0 = h4(textureGather(0, src_tex, smp, uv) * 255.0);
+    r1 = h4(textureGather(0, src_tex, smp, uv, vec2<i32>(2, 0)) * 255.0);
+    r2 = h4(textureGather(0, src_tex, smp, uv, vec2<i32>(0, 2)) * 255.0);
+    r3 = h4(textureGather(0, src_tex, smp, uv, vec2<i32>(2, 2)) * 255.0);
   } else {
     let mx = vec2<i32>(i32(params.width) - 1, i32(params.height) - 1);
-    v[0] = h4(load_quad(base + vec2<i32>(0, 0), mx) * 255.0);
-    v[1] = h4(load_quad(base + vec2<i32>(2, 0), mx) * 255.0);
-    v[2] = h4(load_quad(base + vec2<i32>(0, 2), mx) * 255.0);
-    v[3] = h4(load_quad(base + vec2<i32>(2, 2), mx) * 255.0);
+    r0 = load_quad(base, mx);
+    r1 = load_quad(base + vec2<i32>(2, 0), mx);
+    r2 = load_quad(base + vec2<i32>(0, 2), mx);
+    r3 = load_quad(base + vec2<i32>(2, 2), mx);
   }
-  let mn = min(min(v[0], v[1]), min(v[2], v[3]));
-  let mxv = max(max(v[0], v[1]), max(v[2], v[3]));
-  let vmin = min(min(mn.x, mn.y), min(mn.z, mn.w));
-  let vmax = max(max(mxv.x, mxv.y), max(mxv.z, mxv.w));
-
-  // Seed endpoints at the exact extremes; spans ≤ 7 (incl. flat blocks)
-  // seed a 7-wide window instead — lossless, and the refit keeps it.
-  let small = vmax - vmin <= h(7.0);
-  let r1 = fu(f32(select(vmin, min(vmin, h(248.0)), small)));
-  let r0 = select(fu(f32(vmax)), r1 + 7u, small);
-
-  let r0h = h(f32(r0));
-  let dirf = f32(r1) - f32(r0);
-  // Pass-1 levels come from the seed range INSET by ~5.5/256 of the span.
-  let scale = h(7.3125 / dirf);
-
-  // Pass 1 — t = d·scale ∈ [0,7.3125] by construction (seed covers the
-  // data), so L = floor(t + 11/32) ∈ [0,7] needs no clamp.
-  var sL = h(0.0); var sLL = h(0.0); var sd = 0.0; var sLd = 0.0;
-  for (var q: u32 = 0u; q < 4u; q = q + 1u) {
-    let d = v[q] - r0h;
-    let L = floor(d * scale + h(0.34375));
-    sL = sL + dot(L, h4(1.0)); sLL = sLL + dot(L, L);
-    sd = sd + f32(dot(d, h4(1.0)));
-    sLd = sLd + dot(vec4<f32>(L), vec4<f32>(d));
-  }
-
-  // Refit in f32: least-squares line v ≈ r0 + α + β·L through the pass-1
-  // levels. den = 0 ⟺ every pixel on one level — keep the seed then.
-  let sLf = f32(sL);
-  let den = 16.0 * f32(sLL) - sLf * sLf;
-  let beta = (16.0 * sLd - sLf * sd) / den;
-  let e0 = f32(r0) + (sd - beta * sLf) * (1.0 / 16.0);
-  let q0f = floor(clamp(e0, 0.0, 255.0) + 0.5);
-  let q1f = floor(clamp(e0 + 7.0 * beta, 0.0, 255.0) + 0.5);
-  let acc = (den > 0.0) & (q0f > q1f);
-  let n0 = select(r0, fu(q0f), acc);
-  let n1 = select(r1, fu(q1f), acc);
-
-  // Pass 2 — levels against the FINAL endpoints, accumulated as 3-bit
-  // fields in f32 (Σ L·8^k ≤ 2^24 − 1, exact): A = pixels 0..7, B = 8..15.
-  let n0h = h(f32(n0));
-  let sc2 = h(7.0 / (f32(n1) - f32(n0)));
-  var pk = vec2<f32>(0.0);
-  var sLq = h(0.0);
-  for (var q: u32 = 0u; q < 4u; q = q + 1u) {
-    let L = clamp(floor((v[q] - n0h) * sc2 + h(0.5)), h4(0.0), h4(7.0));
-    let w = select(W0, W1, (q & 1u) == 1u);
-    let hi = q >= 2u;
-    let p = dot(vec4<f32>(L), w);
-    pk = pk + vec2<f32>(select(p, 0.0, hi), select(0.0, p, hi));
-    sLq = sLq + dot(L, h4(1.0));
-  }
-  // Offset round: shift both endpoints by the rounded mean residual.
-  let n0f = f32(n0);
-  let res = sd + 16.0 * (f32(r0) - n0f) - (f32(n1) - n0f) * f32(sLq) * (1.0 / 7.0);
-  let sh = clamp(floor(res * (1.0 / 16.0) + 0.5), -f32(n1), 255.0 - n0f);
-  let m0 = fu(n0f + sh);
-  let m1 = fu(f32(n1) + sh);
-  let iA = lvl_to_idx(u32(pk.x));
-  let iB = lvl_to_idx(u32(pk.y));
-
-  // BC4 block = 2 endpoint bytes + 48 index bits = 2 u32s.
+  let r = encode_channel(r0, r1, r2, r3);
   let o = bi * 2u;
-  dst[o] = m0 | (m1 << 8u) | (iA << 16u);
-  dst[o + 1u] = (iA >> 16u) | (iB << 8u);
+  dst[o] = r.x;
+  dst[o + 1u] = r.y;
 }

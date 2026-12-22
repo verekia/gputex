@@ -126,6 +126,18 @@ describe('BC4Encoder', () => {
       expect(src).toContain('let o = bi * 2u;')
     }
   })
+
+  it('shares its channel encoder with BC5, and one text between f16 and f32', () => {
+    const bc4: AnyProto = Object.create(BC4Encoder.prototype)
+    const bc5: AnyProto = Object.create(BC5Encoder.prototype)
+    expect(moduleBody(bc4.wgslSourceFastF16())).toBe(moduleBody(bc4.wgslSource()))
+    expect(moduleBody(bc5.wgslSourceFastF16())).toBe(moduleBody(bc5.wgslSource()))
+    // From the index remap up to the entry point: a BC4 block must stay
+    // byte-identical to the R half of a BC5 block.
+    const core = (src: string): string => src.slice(src.indexOf('fn lvl_to_idx'), src.indexOf('@compute'))
+    expect(core(bc4.wgslSource())).toContain('fn encode_channel')
+    expect(core(bc4.wgslSource())).toBe(core(bc5.wgslSource()))
+  })
 })
 
 describe('EACR11Encoder', () => {

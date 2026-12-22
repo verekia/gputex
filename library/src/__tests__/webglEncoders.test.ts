@@ -42,7 +42,7 @@ describe('BC5WebGLEncoder', () => {
     expect(view.supportsSrgb).toBe(false)
     const src: string = view.fragSource()
     expectValidFragSource(src)
-    expect(src).toContain('lvlToIdx')
+    expect(src).toContain('lvl_to_idx')
   })
 })
 
@@ -54,7 +54,11 @@ describe('BC4WebGLEncoder', () => {
     expect(view.supportsSrgb).toBe(false)
     const src: string = view.fragSource()
     expectValidFragSource(src)
-    expect(src).toContain('lvlToIdx')
+    // Same channel encoder as BC5: a BC4 block is the R half of a BC5 block.
+    const core = (glsl: string): string => glsl.slice(glsl.indexOf('uint lvl_to_idx'), glsl.indexOf('// Texel of'))
+    const bc5: AnyProto = Object.create(BC5WebGLEncoder.prototype)
+    expect(core(src)).toContain('uvec2 encode_channel')
+    expect(core(src)).toBe(core(bc5.fragSource()))
   })
 })
 
