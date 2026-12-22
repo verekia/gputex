@@ -1,265 +1,201 @@
 #version 300 es
 // BC1 (DXT1) fragment-shader encoder — WebGL2 port of bc1.wgsl.
 //
-// One fragment per 4×4 block. Output is the 8-byte BC1 block as 2 × u32 in
-// outColor.rg (outColor.ba unused); the encoder reads back RGBA32UI and keeps
-// the low two words per block. Same algorithm and arithmetic as bc1.wgsl
-// (see bc1_fast_f16.wgsl for the measurements): near-flat blocks take a
-// solid colour — per channel the endpoint pair whose ⅔/⅓ interpolant lands
-// nearest the block mean; other blocks get a principal-axis endpoint seed
-// (covariance power-iteration; inset bbox on degenerate blocks), inset by
-// ~half a 565 cell along the axis. A projection pass assigns every pixel the
-// rounded projection onto the decoded-endpoint line (the 4 palette entries
-// are colinear and evenly spaced, so that is the nearest entry) while
-// accumulating the block error and projection moments, followed by up to
-// TWO least-squares refit rounds solved from those moments (re-quantise,
-// reproject, accept only on lower block error). Always 4-colour mode.
+// One fragment per 4×4 block → 8-byte block as 2 × u32 in outColor.rg
+// (outColor.ba unused; the encoder reads back RGBA32UI and keeps the low two
+// words). A statement-for-statement port. The algorithm and the measurements
+// are documented in bc1_fast_f16.wgsl, the block layout in bc1.wgsl.
 
 precision highp float;
 precision highp int;
 
 uniform sampler2D uSrc;
-uniform ivec2 uSrcSize; // original (unpadded) width, height
-uniform int uFlipY;     // 1 = sample bottom-up (matches Three.js flipY)
+uniform ivec2 uSrcSize;
+uniform int uFlipY;
 
 layout(location = 0) out uvec4 outColor;
 
-// Float -> uint for exact integers in [0, 2^23): x + 2^23 holds x in its
-// mantissa (same trick as bc1.wgsl).
-const float MAGIC = 8388608.0;
-const uint MAGIC_BITS = 0x4B000000u;
+// Horizontal reductions of one quad, and of a block given as four quads.
+float hmin(vec4 v) { return min(min(v.x, v.y), min(v.z, v.w)); }
+float hmax(vec4 v) { return max(max(v.x, v.y), max(v.z, v.w)); }
+float hsum(vec4 v) { return (v.x + v.y) + (v.z + v.w); }
+float bmin(vec4 a, vec4 b, vec4 c, vec4 d) { return hmin(min(min(a, b), min(c, d))); }
+float bmax(vec4 a, vec4 b, vec4 c, vec4 d) { return hmax(max(max(a, b), max(c, d))); }
+float bsum(vec4 a, vec4 b, vec4 c, vec4 d) { return hsum((a + b) + (c + d)); }
 
-uint to565(vec3 c) {
-  vec3 q = clamp(floor(c * vec3(31.0, 63.0, 31.0) + 0.5), vec3(0.0), vec3(31.0, 63.0, 31.0));
-  return floatBitsToUint(dot(q, vec3(2048.0, 32.0, 1.0)) + MAGIC) ^ MAGIC_BITS;
+// One 2×2 quad, one vec4 per channel: x = (0,1), y = (1,1), z = (1,0),
+// w = (0,0) (textureGather component order, as in the WGSL).
+struct Quad { vec4 r; vec4 g; vec4 b; };
+vec4 texel(int x, int y) {
+  return texelFetch(uSrc, ivec2(x, (uFlipY != 0) ? (uSrcSize.y - 1 - y) : y), 0);
+}
+Quad load_quad(ivec2 x, ivec2 y) {
+  vec4 p = texel(x.x, y.y);
+  vec4 q = texel(x.y, y.y);
+  vec4 r = texel(x.y, y.x);
+  vec4 s = texel(x.x, y.x);
+  return Quad(vec4(p.x, q.x, r.x, s.x), vec4(p.y, q.y, r.y, s.y), vec4(p.z, q.z, r.z, s.z));
 }
 
-// 5/6-bit → 8-bit: (x*527+23)>>6 (6-bit: 259/33) — round-to-nearest scaling,
-// matching bc1_ref.ts and the hardware decoders (NOT plain bit-replication,
-// which differs for some codes, e.g. 5-bit 3 → 25 vs 24).
-vec3 from565(uint c) {
-  uint r = (c >> 11) & 31u;
-  uint g = (c >> 5) & 63u;
-  uint b = c & 31u;
-  uint r8 = (r * 527u + 23u) >> 6;
-  uint g8 = (g * 259u + 33u) >> 6;
-  uint b8 = (b * 527u + 23u) >> 6;
-  return vec3(float(r8), float(g8), float(b8)) / 255.0;
+// 565 codes of a colour in [0, 255], and what a decoder makes of them:
+// (x·527 + 23) >> 6 for 5 bits, (x·259 + 33) >> 6 for 6 (exact in f32).
+const vec3 CMAX = vec3(31.0, 63.0, 31.0);
+vec3 enc565(vec3 x) { return floor(clamp(x * (1.0 / 255.0), 0.0, 1.0) * CMAX + 0.5); }
+vec3 dec565(vec3 q) { return floor(q * vec3(8.234375, 4.046875, 8.234375) + vec3(0.359375, 0.515625, 0.359375)); }
+
+// Levels 0..3 of one quad: t·k + o is the position in [0, 1] between the end
+// points. levels3 does the same from the three channels.
+vec4 levels(vec4 t, float k, float o) { return floor(clamp(t * k + o, 0.0, 1.0) * 3.0 + 0.5); }
+vec4 levels3(vec4 r, vec4 g, vec4 b, vec3 k, float o) { return floor(clamp((r * k.x + g * k.y) + (b * k.z + o), 0.0, 1.0) * 3.0 + 0.5); }
+
+// Normal equations of a level assignment: with w = L/3 the error of end
+// points off the optimum by (x, y) grows by A·x² + 2B·x·y + C·y², where
+// A = Σ(1−w)², B = Σ(1−w)w, C = Σw². rden = 1 / (ΣL² − (ΣL)²/16), 0 when all
+// texels share one level (then any fit through the mean will do).
+struct Normal { float A; float B; float C; float rden; };
+Normal normal(float sL, float sLL) {
+  float C = sLL * (1.0 / 9.0);
+  float B = sL * (1.0 / 3.0) - C;
+  float den = sLL - sL * sL * (1.0 / 16.0);
+  return Normal(16.0 - sL * (2.0 / 3.0) + C, B, C, (den > 0.5 ? 1.0 / max(den, 0.5) : 0.0));
 }
 
-// Force 4-colour mode: c0 > c1 strictly.
-uvec2 order565(uint a, uint b) {
-  uint c0 = a;
-  uint c1 = b;
-  if (c0 == c1) {
-    if (c1 > 0u) { c1 = c1 - 1u; } else { c0 = c0 + 1u; }
-  } else if (c0 < c1) {
-    uint t = c0; c0 = c1; c1 = t;
-  }
-  return uvec2(c0, c1);
+// Error added by rounding end points e0, e1 (in [0, 255]) to 565.
+float rounding(Normal n, vec3 e0, vec3 e1) {
+  vec3 x = dec565(enc565(e0)) - e0;
+  vec3 y = dec565(enc565(e1 - x * (n.B / max(n.C, 0.1)))) - e1;
+  return dot((x * n.A + y * (2.0 * n.B)) * x + y * y * n.C, vec3(1.0));
 }
 
-// Per-invocation scratch (GLSL would copy array parameters by value).
-vec3 gPixels[16];
-
-// One projection pass against the decoded endpoints of (c0,c1): levels
-// L = 0..3 along p0→p1, the packed indices, the block's squared error, and
-// the projection MOMENTS a refit needs: ΣL, ΣL², Σu, ΣL·u (u = v − p0).
-// Level → BC1 index: 0→0 (c0), 1→2, 2→3, 3→1 (c1): packed LUT (0x78 >> 2L) & 3.
-struct Moments { float sL; float sLL; vec3 sU; vec3 sLu; uint indices; float err; };
-void project(inout Moments m, vec3 v, vec3 p0, vec3 dir, float inv, uint k) {
-  vec3 u = v - p0;
-  float L = clamp(floor(dot(u, dir) * inv + 0.5), 0.0, 3.0);
-  m.sL += L;
-  m.sLL += L * L;
-  m.sU += u;
-  m.sLu += L * u;
-  m.indices |= ((0x78u >> (floatBitsToUint(L * 2.0 + MAGIC) & 7u)) & 3u) << (k * 2u);
-  vec3 e = u - L * (1.0 / 3.0) * dir;
-  m.err += dot(e, e);
+// One candidate assignment: the map t → L that sends the projected range to
+// [lo, hi], and its block error after rounding (less the constant Σ|p − m|²),
+// for end points on the axis: m ± multiples of ax, in 8-bit levels.
+struct Fit { float cost; float k; float o; };
+Fit trial(vec4 t0, vec4 t1, vec4 t2, vec4 t3, float tmin, float inv, vec3 m, vec3 ax, float lo, float hi) {
+  float k = (hi - lo) * (1.0 / 3.0) * inv;
+  float o = lo * (1.0 / 3.0) - tmin * k;
+  vec4 l0 = levels(t0, k, o); vec4 l1 = levels(t1, k, o);
+  vec4 l2 = levels(t2, k, o); vec4 l3 = levels(t3, k, o);
+  float sL = bsum(l0, l1, l2, l3);
+  float sLL = (dot(l0, l0) + dot(l1, l1)) + (dot(l2, l2) + dot(l3, l3));
+  float sLt = (dot(l0, t0) + dot(l1, t1)) + (dot(l2, t2) + dot(l3, t3));
+  Normal n = normal(sL, sLL);
+  float s = sLt * n.rden; // slope: axis units per level
+  vec3 e0 = m - ax * (s * sL * (1.0 / 16.0));
+  // (255/16)² takes the explained variance s·ΣLt from axis units to levels².
+  return Fit(rounding(n, e0, e0 + ax * (s * 3.0)) - s * sLt * 254.004, k, o);
 }
-// Unrolled over constant texel indices, like bc1.wgsl (same summation
-// order, so the two stay byte-identical).
-Moments moments(uint c0, uint c1) {
-  vec3 p0 = from565(c0);
-  vec3 dir = from565(c1) - p0;
-  float inv = 3.0 / dot(dir, dir);
-  Moments m = Moments(0.0, 0.0, vec3(0.0), vec3(0.0), 0u, 0.0);
-  project(m, gPixels[0], p0, dir, inv, 0u);
-  project(m, gPixels[1], p0, dir, inv, 1u);
-  project(m, gPixels[2], p0, dir, inv, 2u);
-  project(m, gPixels[3], p0, dir, inv, 3u);
-  project(m, gPixels[4], p0, dir, inv, 4u);
-  project(m, gPixels[5], p0, dir, inv, 5u);
-  project(m, gPixels[6], p0, dir, inv, 6u);
-  project(m, gPixels[7], p0, dir, inv, 7u);
-  project(m, gPixels[8], p0, dir, inv, 8u);
-  project(m, gPixels[9], p0, dir, inv, 9u);
-  project(m, gPixels[10], p0, dir, inv, 10u);
-  project(m, gPixels[11], p0, dir, inv, 11u);
-  project(m, gPixels[12], p0, dir, inv, 12u);
-  project(m, gPixels[13], p0, dir, inv, 13u);
-  project(m, gPixels[14], p0, dir, inv, 14u);
-  project(m, gPixels[15], p0, dir, inv, 15u);
-  return m;
+Fit better(Fit p, Fit q) {
+  bool c = q.cost < p.cost;
+  return Fit((c ? q.cost : p.cost), (c ? q.k : p.k), (c ? q.o : p.o));
 }
 
-// One least-squares refit from moments (b = L/3, a = 1 − b):
-//   sBB = ΣL²/9   sAB = ΣL/3 − ΣL²/9   sAA = 16 − 2ΣL/3 + ΣL²/9
-//   Σb·u = ΣL·u/3   Σa·u = Σu − Σb·u
-// clamped to [limLo, limHi], re-quantised and ordered. Returns (c0, c1)
-// unchanged when every pixel sits on ONE level (16·ΣL² == (ΣL)², singular).
-uvec2 solve(Moments m, uint c0, uint c1, vec3 limLo, vec3 limHi) {
-  if (16.0 * m.sLL == m.sL * m.sL) { return uvec2(c0, c1); }
-  float sBB = m.sLL * (1.0 / 9.0);
-  float sAB = m.sL * (1.0 / 3.0) - sBB;
-  float sAA = 16.0 - m.sL * (2.0 / 3.0) + sBB;
-  float det = sAA * sBB - sAB * sAB;
-  vec3 p0 = from565(c0);
-  vec3 sBu = m.sLu * (1.0 / 3.0);
-  vec3 sAu = m.sU - sBu;
-  vec3 e0 = clamp(p0 + (sBB * sAu - sAB * sBu) / det, limLo, limHi);
-  vec3 e1 = clamp(p0 + (sAA * sBu - sAB * sAu) / det, limLo, limHi);
-  return order565(to565(e0), to565(e1));
-}
-
-// Solid-colour channel code: the pair (a, b) of `bits`-bit codes whose ⅔/⅓
-// interpolant (2·dec(a) + dec(b))/3 — palette index 2 — lands nearest v
-// (8-bit units).
-uvec2 solidPair(float v, uint bits) {
-  uint maxc = (1u << bits) - 1u;
-  uint q = min(uint(v * float(maxc) / 255.0), maxc - 1u);
-  float x;
-  float y;
-  if (bits == 5u) {
-    x = float((q * 527u + 23u) >> 6);
-    y = float(((q + 1u) * 527u + 23u) >> 6);
-  } else {
-    x = float((q * 259u + 33u) >> 6);
-    y = float(((q + 1u) * 259u + 33u) >> 6);
-  }
-  uvec2 best = uvec2(q, q);
-  float be = abs(x - v);
-  float m1 = (2.0 * x + y) / 3.0;
-  if (abs(m1 - v) < be) { be = abs(m1 - v); best = uvec2(q, q + 1u); }
-  float m2 = (x + 2.0 * y) / 3.0;
-  if (abs(m2 - v) < be) { be = abs(m2 - v); best = uvec2(q + 1u, q); }
-  if (abs(y - v) < be) { best = uvec2(q + 1u, q + 1u); }
-  return best;
-}
-
-// Principal colour axis via covariance power-iteration, seeded with the bbox
-// diagonal. Returns a unit axis, or vec3(0) for a degenerate (constant)
-// block. The bbox diagonal alone is sign-blind and points across
-// anti-correlated data (normal maps, hue edges) instead of along it.
-vec3 principalAxis(vec3 mean, vec3 seed) {
-  vec3 c0v = vec3(0.0);
-  vec3 c1v = vec3(0.0);
-  vec3 c2v = vec3(0.0);
-  for (int k = 0; k < 16; k++) {
-    vec3 d = gPixels[k] - mean;
-    c0v += d.x * d;
-    c1v += d.y * d;
-    c2v += d.z * d;
-  }
-  vec3 v = seed;
-  float len = length(v);
-  if (len < 1e-9) { return vec3(0.0); }
-  v = v / len;
-  for (int it = 0; it < 8; it++) {
-    vec3 nv = vec3(dot(c0v, v), dot(c1v, v), dot(c2v, v));
-    len = length(nv);
-    if (len < 1e-12) { return vec3(0.0); }
-    v = nv / len;
-  }
-  return v;
-}
+// One quad's levels as two half-rows of 2-bit fields: x = texels (0,0)
+// (1,0), y = (0,1) (1,1).
+vec2 half_rows(vec4 w) { return vec2(w.w + w.z * 4.0, w.x + w.y * 4.0); }
 
 void main() {
   ivec2 base = ivec2(gl_FragCoord.xy) * 4;
-  ivec2 maxXY = uSrcSize - ivec2(1);
 
-  vec3 bbMin = vec3(1.0);
-  vec3 bbMax = vec3(0.0);
-  vec3 mean = vec3(0.0);
-  float gd = 0.0;
-  for (int i = 0; i < 16; i++) {
-    ivec2 p = min(base + ivec2(i & 3, i >> 2), maxXY);
-    int sy = (uFlipY != 0) ? (uSrcSize.y - 1 - p.y) : p.y;
-    vec3 c = texelFetch(uSrc, ivec2(p.x, sy), 0).rgb;
-    gPixels[i] = c;
-    bbMin = min(bbMin, c);
-    bbMax = max(bbMax, c);
-    mean += c;
-    gd = max(gd, max(abs(c.x - c.y), abs(c.x - c.z)));
-  }
-  mean = mean * (1.0 / 16.0);
-  // Exactly-gray blocks free the refit from the bbox clamp (no hue to
-  // protect; smooth gradients want endpoints outside the data range).
-  bool gray = gd == 0.0;
-  vec3 limLo = gray ? vec3(0.0) : bbMin;
-  vec3 limHi = gray ? vec3(1.0) : bbMax;
+  // The block as four 2×2 quads per channel (quad 1 = top right, 2 = bottom
+  // left, 3 = bottom right). Edge blocks repeat the last row / column.
+  ivec4 xs = min(ivec4(base.x) + ivec4(0, 1, 2, 3), ivec4(uSrcSize.x - 1));
+  ivec4 ys = min(ivec4(base.y) + ivec4(0, 1, 2, 3), ivec4(uSrcSize.y - 1));
+  Quad c0 = load_quad(xs.xy, ys.xy); vec4 r0 = c0.r; vec4 g0 = c0.g; vec4 b0 = c0.b;
+  Quad c1 = load_quad(xs.zw, ys.xy); vec4 r1 = c1.r; vec4 g1 = c1.g; vec4 b1 = c1.b;
+  Quad c2 = load_quad(xs.xy, ys.zw); vec4 r2 = c2.r; vec4 g2 = c2.g; vec4 b2 = c2.b;
+  Quad c3 = load_quad(xs.zw, ys.zw); vec4 r3 = c3.r; vec4 g3 = c3.g; vec4 b3 = c3.b;
+  // Deviations from the mean, ×16.
+  vec3 m = vec3(bsum(r0, r1, r2, r3), bsum(g0, g1, g2, g3), bsum(b0, b1, b2, b3));
+  vec4 dr0 = r0 * 16.0 - m.x; vec4 dr1 = r1 * 16.0 - m.x; vec4 dr2 = r2 * 16.0 - m.x; vec4 dr3 = r3 * 16.0 - m.x;
+  vec4 dg0 = g0 * 16.0 - m.y; vec4 dg1 = g1 * 16.0 - m.y; vec4 dg2 = g2 * 16.0 - m.y; vec4 dg3 = g3 * 16.0 - m.y;
+  vec4 db0 = b0 * 16.0 - m.z; vec4 db1 = b1 * 16.0 - m.z; vec4 db2 = b2 * 16.0 - m.z; vec4 db3 = b3 * 16.0 - m.z;
+  // Covariance.
+  float vrr = (dot(dr0, dr0) + dot(dr1, dr1)) + (dot(dr2, dr2) + dot(dr3, dr3));
+  float vgg = (dot(dg0, dg0) + dot(dg1, dg1)) + (dot(dg2, dg2) + dot(dg3, dg3));
+  float vbb = (dot(db0, db0) + dot(db1, db1)) + (dot(db2, db2) + dot(db3, db3));
+  float vgb = (dot(dg0, db0) + dot(dg1, db1)) + (dot(dg2, db2) + dot(dg3, db3));
+  float vrb = (dot(dr0, db0) + dot(dr1, db1)) + (dot(dr2, db2) + dot(dr3, db3));
+  float vrg = (dot(dr0, dg0) + dot(dr1, dg1)) + (dot(dr2, dg2) + dot(dr3, dg3));
+  float nr = 1.0 / max(max(vrr, max(vgg, vbb)), 1e-3);
+  // C as its diagonal D and off-diagonal K = (gb, rb, rg), so that C·v is
+  // D·v + K.zxy·v.yzx + K.yzx·v.zxy.
+  vec3 D = vec3(vrr, vgg, vbb) * nr;
+  vec3 K = vec3(vgb, vrb, vrg) * nr;
+  // Principal axis: the largest covariance column, then two power steps.
+  float e = max(D.x, max(D.y, D.z));
+  bvec3 j = equal(D, vec3(e));
+  float re = 1.0 / max(e, 1e-4);
+  vec3 v = (j.x ? vec3(D.x, K.z, K.y) : (j.y ? vec3(K.z, D.y, K.x) : vec3(K.y, K.x, D.z))) * re;
+  v = (D * v + K.zxy * v.yzx + K.yzx * v.zxy) * re;
+  v = v * inversesqrt(max(dot(v, v), 6.2e-5));
+  v = (D * v + K.zxy * v.yzx + K.yzx * v.zxy) * re;
+  vec3 ax = v * inversesqrt(max(dot(v, v), 6.2e-5));
+  // Projections, in 1/16 of the unit range; the constant block has ax = 0.
+  vec4 t0 = dr0 * ax.x + dg0 * ax.y + db0 * ax.z;
+  vec4 t1 = dr1 * ax.x + dg1 * ax.y + db1 * ax.z;
+  vec4 t2 = dr2 * ax.x + dg2 * ax.y + db2 * ax.z;
+  vec4 t3 = dr3 * ax.x + dg3 * ax.y + db3 * ax.z;
+  float tmin = bmin(t0, t1, t2, t3);
+  float inv = 1.0 / max(bmax(t0, t1, t2, t3) - tmin, 0.03);
+  vec3 mv = m * (255.0 / 16.0);
+  vec3 av = ax * (255.0 / 16.0);
+  // Candidate assignments (see header).
+  Fit f = trial(t0, t1, t2, t3, tmin, inv, mv, av, -0.07, 3.38);
+  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, -0.43, 3.07));
+  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, 0.91, 3.29));
+  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, -0.25, 2.19));
+  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, 0.96, 2.17));
+  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, -0.02, 0.98));
+  // Every texel on level 1: a solid ⅔/⅓ mix at the mean.
+  f = better(f, Fit(rounding(Normal(64.0 / 9.0, 32.0 / 9.0, 16.0 / 9.0, 0.0), mv, mv), 0.0, 1.0 / 3.0));
+  // The winner: least squares per channel, end point 0 rounded both ways
+  // with end point 1 following.
+  vec4 l0 = levels(t0, f.k, f.o); vec4 l1 = levels(t1, f.k, f.o);
+  vec4 l2 = levels(t2, f.k, f.o); vec4 l3 = levels(t3, f.k, f.o);
+  float sL = bsum(l0, l1, l2, l3);
+  Normal n = normal(sL, (dot(l0, l0) + dot(l1, l1)) + (dot(l2, l2) + dot(l3, l3)));
+  float sr = (dot(l0, dr0) + dot(l1, dr1)) + (dot(l2, dr2) + dot(l3, dr3));
+  float sg = (dot(l0, dg0) + dot(l1, dg1)) + (dot(l2, dg2) + dot(l3, dg3));
+  float sb = (dot(l0, db0) + dot(l1, db1)) + (dot(l2, db2) + dot(l3, db3));
+  vec3 s = vec3(sr, sg, sb) * (n.rden * (255.0 / 16.0));
+  vec3 e0 = mv - s * (sL * (1.0 / 16.0));
+  vec3 e1 = e0 + s * 3.0;
+  float r = n.B / max(n.C, 0.1);
+  vec3 qa = floor(clamp(e0 * (1.0 / 255.0), 0.0, 1.0) * CMAX);
+  vec3 qb = min(qa + 1.0, CMAX);
+  vec3 xa = dec565(qa) - e0;
+  vec3 xb = dec565(qb) - e0;
+  vec3 pa = enc565(e1 - xa * r);
+  vec3 pb = enc565(e1 - xb * r);
+  vec3 ya = dec565(pa) - e1;
+  vec3 yb = dec565(pb) - e1;
+  vec3 ca = (xa * n.A + ya * (2.0 * n.B)) * xa + ya * ya * n.C;
+  vec3 cb = (xb * n.A + yb * (2.0 * n.B)) * xb + yb * yb * n.C;
+  vec3 q0 = mix(qa, qb, lessThan(cb, ca));
+  vec3 q1 = mix(pa, pb, lessThan(cb, ca));
+  // Nearest palette entry: the rounded position along the decoded line.
+  vec3 p0 = dec565(q0);
+  vec3 p1 = dec565(q1);
+  vec3 d = (p1 - p0) * (16.0 / 255.0);
+  vec3 kd = d * (1.0 / max(dot(d, d), 1e-3));
+  float od = -dot((p0 - mv) * (16.0 / 255.0), kd);
+  vec4 i0 = levels3(dr0, dg0, db0, kd, od);
+  vec4 i1 = levels3(dr1, dg1, db1, kd, od);
+  vec4 i2 = levels3(dr2, dg2, db2, kd, od);
+  vec4 i3 = levels3(dr3, dg3, db3, kd, od);
+  // Levels as 2-bit fields, texel 0 lowest; exact integers < 2^16.
+  vec2 ra = half_rows(i0) + half_rows(i1) * 16.0;
+  vec2 rb = half_rows(i2) + half_rows(i3) * 16.0;
+  uint lv = uint(ra.x + ra.y * 256.0) | (uint(rb.x + rb.y * 256.0) << 16u);
+  // 4-colour mode needs color0 > color1: swapping them mirrors the levels
+  // (L → 3 − L). Then level → BC1 index: 0→0, 1→2, 2→3, 3→1.
+  uint u0 = uint(dot(q0, vec3(2048.0, 32.0, 1.0)));
+  uint u1 = uint(dot(q1, vec3(2048.0, 32.0, 1.0)));
+  uint l = (u0 < u1 ? ~lv : lv);
+  uint ix = ((l ^ (l << 1u)) & 0xAAAAAAAAu) | ((l >> 1u) & 0x55555555u);
+  uint w0 = max(u0, u1) | (min(u0, u1) << 16u);
+  uint w1 = (u0 == u1 ? 0u : ix);
 
-  // Near-flat blocks (every channel within 3 levels): solid colour at the
-  // block mean; they share the index pass below and skip the seed + refits.
-  vec3 span = bbMax - bbMin;
-  bool flatBlock = max(max(span.x, span.y), span.z) <= 3.0 / 255.0;
-  uint c0;
-  uint c1;
-  if (flatBlock) {
-    vec3 m8 = mean * 255.0;
-    uvec2 pr = solidPair(m8.x, 5u);
-    uvec2 pg = solidPair(m8.y, 6u);
-    uvec2 pb = solidPair(m8.z, 5u);
-    uint s0 = (pr.x << 11) | (pg.x << 5) | pb.x;
-    uint s1 = (pr.y << 11) | (pg.y << 5) | pb.y;
-    c0 = max(s0, s1);
-    c1 = min(s0, s1);
-  } else {
-    // Principal-axis seed at the exact projection extents, inset by ~half a
-    // 565 cell along the axis. Degenerate blocks keep the inset-bbox seed.
-    vec3 seedHi;
-    vec3 seedLo;
-    vec3 axis = principalAxis(mean, bbMax - bbMin);
-    if (dot(axis, axis) > 0.0) {
-      float tMin = 1e30;
-      float tMax = -1e30;
-      for (int k = 0; k < 16; k++) {
-        float t = dot(gPixels[k] - mean, axis);
-        tMin = min(tMin, t);
-        tMax = max(tMax, t);
-      }
-      float pad = (tMax - tMin) / 16.0;
-      seedHi = clamp(mean + (tMax - pad) * axis, vec3(0.0), vec3(1.0));
-      seedLo = clamp(mean + (tMin + pad) * axis, vec3(0.0), vec3(1.0));
-    } else {
-      vec3 inset = (bbMax - bbMin) / 16.0;
-      seedHi = clamp(bbMax - inset, vec3(0.0), vec3(1.0));
-      seedLo = clamp(bbMin + inset, vec3(0.0), vec3(1.0));
-    }
-    uvec2 seed = order565(to565(seedHi), to565(seedLo));
-    c0 = seed.x;
-    c1 = seed.y;
-  }
-
-  // Projection pass on the seed, then up to two least-squares refit rounds,
-  // each re-projected and accepted only if the block error drops. Equal
-  // flat codes encode the colour itself: index 0.
-  uint indices = 0u;
-  if (c0 != c1) {
-    Moments cur = moments(c0, c1);
-    int rounds = flatBlock ? 0 : 2;
-    for (int it = 0; it < rounds; it++) {
-      uvec2 cand = solve(cur, c0, c1, limLo, limHi);
-      if (cand.x == c0 && cand.y == c1) { break; }
-      Moments nxt = moments(cand.x, cand.y);
-      if (nxt.err >= cur.err) { break; }
-      c0 = cand.x;
-      c1 = cand.y;
-      cur = nxt;
-    }
-    indices = cur.indices;
-  }
-
-  outColor = uvec4(c0 | (c1 << 16), indices, 0u, 0u);
+  outColor = uvec4(w0, w1, 0u, 0u);
 }

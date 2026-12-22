@@ -4,12 +4,11 @@
 // the default desktop choice — see selectFormat.ts); it also remains
 // available for callers that want BC1 directly.
 //
-// Like the other block encoders it offers two quality levels: 'fast'
-// (default — bbox endpoints + one least-squares refit) and 'high'
-// (principal-axis seed + iterative refit). See `bc1.wgsl` / `bc1_ref.ts`.
-// On devices with shader-f16 the fast path runs the dedicated f16 module
-// (`bc1_fast_f16.wgsl`) — BC1 endpoints are 565-quantised anyway, so f16
-// loses nothing.
+// The kernel scores several ways of assigning the block's texels to the four
+// palette levels, each priced in closed form including the 565 rounding of
+// its end points, and keeps the best; see the header of
+// `bc1_fast_f16.wgsl`. There is no quality toggle. Devices with shader-f16
+// run that module, others the f32 build of the same text (`bc1.wgsl`).
 //
 // See `Encoder.ts` for the shared encode pipeline. This file only declares
 // the format metadata and loads the WGSL sources.

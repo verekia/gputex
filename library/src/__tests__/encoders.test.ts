@@ -40,8 +40,22 @@ describe('BC1Encoder metadata', () => {
     expect(src).toContain('@compute')
     expect(src).toContain('@workgroup_size')
     // Sanity: the shader exposes the BC1-specific helpers by name.
-    expect(src).toContain('fn moments')
-    expect(src).toContain('fn principal_axis')
+    expect(src).toContain('fn trial')
+    expect(src).toContain('fn enc565')
+  })
+
+  it('keeps the f16 and f32 modules textually identical below the header', () => {
+    const view: AnyProto = Object.create(BC1Encoder.prototype)
+    expect(moduleBody(view.wgslSourceFastF16())).toBe(moduleBody(view.wgslSource()))
+  })
+
+  it('expands 565 codes in float exactly like the integer decoder', () => {
+    const view: AnyProto = Object.create(BC1Encoder.prototype)
+    expect(view.wgslSource()).toContain(
+      'floor(q * vec3<f32>(8.234375, 4.046875, 8.234375) + vec3<f32>(0.359375, 0.515625, 0.359375))',
+    )
+    for (let q = 0; q < 32; q++) expect(Math.floor(q * 8.234375 + 0.359375)).toBe((q * 527 + 23) >> 6)
+    for (let q = 0; q < 64; q++) expect(Math.floor(q * 4.046875 + 0.515625)).toBe((q * 259 + 33) >> 6)
   })
 })
 
