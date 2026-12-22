@@ -39,6 +39,10 @@ fn bmin(a: h4, b: h4, c: h4, d: h4) -> h { return hmin(min(min(a, b), min(c, d))
 fn bmax(a: h4, b: h4, c: h4, d: h4) -> h { return hmax(max(max(a, b), max(c, d))); }
 fn bsum(a: h4, b: h4, c: h4, d: h4) -> h { return hsum((a + b) + (c + d)); }
 
+// Σ of a channel in f32. The deviations below are taken in f32 too: Metal's
+// fast-math reassociates an f16 mean subtraction and loses its low bits.
+fn msum(a: h4, b: h4, c: h4, d: h4) -> f32 { let s = (vec4<f32>(a) + vec4<f32>(b)) + (vec4<f32>(c) + vec4<f32>(d)); return (s.x + s.y) + (s.z + s.w); }
+
 // One 2×2 quad, one vec4 per channel, in textureGather component order:
 // x = (0,1), y = (1,1), z = (1,0), w = (0,0).
 struct Quad { r: h4, g: h4, b: h4, };
@@ -124,10 +128,11 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
   let c2 = load_quad(xs.xy, ys.zw); let r2 = c2.r; let g2 = c2.g; let b2 = c2.b;
   let c3 = load_quad(xs.zw, ys.zw); let r3 = c3.r; let g3 = c3.g; let b3 = c3.b;
   // Deviations from the mean, ×16.
-  let m = h3(bsum(r0, r1, r2, r3), bsum(g0, g1, g2, g3), bsum(b0, b1, b2, b3));
-  let dr0 = r0 * h(16.0) - m.x; let dr1 = r1 * h(16.0) - m.x; let dr2 = r2 * h(16.0) - m.x; let dr3 = r3 * h(16.0) - m.x;
-  let dg0 = g0 * h(16.0) - m.y; let dg1 = g1 * h(16.0) - m.y; let dg2 = g2 * h(16.0) - m.y; let dg3 = g3 * h(16.0) - m.y;
-  let db0 = b0 * h(16.0) - m.z; let db1 = b1 * h(16.0) - m.z; let db2 = b2 * h(16.0) - m.z; let db3 = b3 * h(16.0) - m.z;
+  let M = vec3<f32>(msum(r0, r1, r2, r3), msum(g0, g1, g2, g3), msum(b0, b1, b2, b3));
+  let m = h3(M);
+  let dr0 = h4(vec4<f32>(r0) * 16.0 - M.x); let dr1 = h4(vec4<f32>(r1) * 16.0 - M.x); let dr2 = h4(vec4<f32>(r2) * 16.0 - M.x); let dr3 = h4(vec4<f32>(r3) * 16.0 - M.x);
+  let dg0 = h4(vec4<f32>(g0) * 16.0 - M.y); let dg1 = h4(vec4<f32>(g1) * 16.0 - M.y); let dg2 = h4(vec4<f32>(g2) * 16.0 - M.y); let dg3 = h4(vec4<f32>(g3) * 16.0 - M.y);
+  let db0 = h4(vec4<f32>(b0) * 16.0 - M.z); let db1 = h4(vec4<f32>(b1) * 16.0 - M.z); let db2 = h4(vec4<f32>(b2) * 16.0 - M.z); let db3 = h4(vec4<f32>(b3) * 16.0 - M.z);
   // Covariance.
   let vrr = (dot(dr0, dr0) + dot(dr1, dr1)) + (dot(dr2, dr2) + dot(dr3, dr3));
   let vgg = (dot(dg0, dg0) + dot(dg1, dg1)) + (dot(dg2, dg2) + dot(dg3, dg3));
@@ -154,7 +159,7 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
   let t3 = dr3 * ax.x + dg3 * ax.y + db3 * ax.z;
   let tmin = bmin(t0, t1, t2, t3);
   let inv = h(1.0) / max(bmax(t0, t1, t2, t3) - tmin, h(0.03));
-  let mv = vec3<f32>(m) * (255.0 / 16.0);
+  let mv = M * (255.0 / 16.0);
   let av = vec3<f32>(ax) * (255.0 / 16.0);
   // Candidate assignments (see header).
   var f = trial(t0, t1, t2, t3, tmin, inv, mv, av, h(-0.11), h(3.28));
