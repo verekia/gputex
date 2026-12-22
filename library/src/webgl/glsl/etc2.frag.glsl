@@ -1,442 +1,337 @@
 #version 300 es
 // ETC2 RGB8 fragment-shader encoder — WebGL2 port of etc2.wgsl.
 //
-// One fragment per 4×4 block. Output is the 8-byte ETC2 block as 2 × u32 in
-// outColor.rg (outColor.ba unused), each word byte-swapped because ETC2 is
-// big-endian on the wire; the encoder reads back RGBA32UI and keeps the low
-// two words per block. Same algorithm and arithmetic as etc2.wgsl (see its
-// header for the design and measurements): scalar-luma selection, O(1) flip
-// preselect with both flips scored for exactly-gray blocks, a two-candidate
-// table search per subblock (lower neighbour skipped when both covers are
-// table 0), and a closed-form planar contest with quantised corners, channel
-// sums kept in the sampler's unit domain (gray blocks snap theirs back to
-// exact integers). WebGL2
-// has no textureGather, so each 2×2 quad is four texelFetch()es arranged in
-// gather order (w=(0,0) z=(1,0) x=(0,1) y=(1,1)). Output matches etc2.wgsl
-// except on rare exact decision ties, which the unit-domain sums' f32
-// rounding resolves per compiler (~1 block in 20k).
+// One fragment per 4×4 block → 8-byte ETC2 block as 2 × u32 in outColor.rg.
+// Statement-for-statement port: the only differences are the texel fetches
+// (no gather; uFlipY mirrors the rows) and the float → uint conversions. The
+// algorithm and the measurements are documented in etc2_fast_f16.wgsl.
 
 precision highp float;
 precision highp int;
 
 uniform sampler2D uSrc;
-uniform ivec2 uSrcSize; // original (unpadded) width, height
-uniform int uFlipY;     // 1 = sample bottom-up (matches Three.js flipY)
+uniform ivec2 uSrcSize;
+uniform int uFlipY;
 
 layout(location = 0) out uvec4 outColor;
 
-const float THR[8] = float[8](15.0, 33.0, 57.0, 82.5, 117.0, 156.0, 208.5, 345.0);
-// Per-table score constants (DK, DM, C0, C1) = (b3² − a3², −2(b3 − a3),
-// 4(a3² + b3²), −(a3 + b3)), with (a3, b3) = 3 × the modifier magnitudes.
-const vec4 TAB[8] = vec4[8](
-  vec4(540.0, -36.0, 2448.0, -30.0),
-  vec4(2376.0, -72.0, 11304.0, -66.0),
-  vec4(6840.0, -120.0, 33192.0, -114.0),
-  vec4(14355.0, -174.0, 69588.0, -165.0),
-  vec4(29484.0, -252.0, 141264.0, -234.0),
-  vec4(52416.0, -336.0, 251136.0, -312.0),
-  vec4(91323.0, -438.0, 443700.0, -417.0),
-  vec4(281520.0, -816.0, 1285128.0, -690.0)
-);
+// One 8-bit level.
+const float LV = (1.0 / 16.0);
 
-// Planar's closed-form estimate models the QUANTISED corners exactly; only
-// decode's floor-rounding (±½ per sample) is unmodelled. This small bias
-// keeps near-ties on the predictable ETC1 side.
-const float PLANAR_FUDGE = 8.0;
-// Fraction of the luma variance the flip preselect treats as absorbed.
-const float KAPPA = 0.9;
-const vec3 ONE3 = vec3(1.0);
-const vec4 ONE4 = vec4(1.0);
-// Float -> uint for exact integers in [0, 2^23): x + 2^23 holds x in its
-// mantissa, so floatBitsToUint(x + MAGIC) ^ MAGIC_BITS == x, and a left
-// shift by >= 8 drops the exponent bits on its own.
-const float MAGIC = 8388608.0;
-const uint MAGIC_BITS = 0x4B000000u;
+float sum2(vec2 v) { return v.x + v.y; }
+float sum3(vec3 v) { return v.x + v.y + v.z; }
+float hsum(vec4 v) { return (v.x + v.y) + (v.z + v.w); }
+float bsum(vec4 a, vec4 b, vec4 c, vec4 d) { return hsum((a + b) + (c + d)); }
+
+// Codes 0..top nearest to a colour.
+vec3 encode3(vec3 v, vec3 top) { return floor(clamp(v * (16.0 / 255.0), vec3(0.0), vec3(1.0)) * top + 0.5); }
+
+// Position of x among seven ascending thresholds.
+uint rank7(float x, vec4 a, vec3 b) {
+  bool p = x > a.w;
+  bool q = x > (p ? b.y : a.y);
+  bool r = x > (p ? (q ? b.z : b.x) : (q ? a.z : a.x));
+  return (p ? 4u : 0u) + (q ? 2u : 0u) + (r ? 1u : 0u);
+}
+
+// Byte t (0..7) of a table held in two words. A runtime-indexed constant
+// array would live in memory on most GPUs.
+float byte_at(uint lo, uint hi, uint t) { return float(((t > 3u ? hi : lo) >> ((t & 3u) * 8u)) & 255u); }
+// ETC1 modifiers: small 2 5 9 13 18 24 33 47, large 8 17 29 42 60 80 106 183.
+vec2 mods(uint t) { return vec2(byte_at(0x0D090502u, 0x2F211812u, t), byte_at(0x2A1D1108u, 0xB76A503Cu, t)) * LV; }
+// T / H distances: 3 6 11 16 23 32 41 64, and the midpoints between them.
+float dist(uint t) { return byte_at(0x100B0603u, 0x40292017u, t) * LV; }
+uint nearest_dist(float x) { return rank7(x, vec4(4.5, 8.5, 13.5, 19.5) * LV, vec3(27.5, 36.5, 52.5) * LV); }
+
+// Error change of 8 texels under table t (see header): u = |luma deviation
+// from the base|, su = Σu.
+struct Tab { float est; uint t; };
+Tab table(vec4 u0, vec4 u1, float su, uint t) {
+  vec2 m = mods(t);
+  float s = m.x + m.y;
+  float d = hsum(abs(u0 - 1.5 * s) + abs(u1 - 1.5 * s));
+  return Tab(12.0 * dot(m, m) - s * su - (m.y - m.x) * d, t);
+}
+Tab better(Tab p, Tab q) {
+  bool c = q.est < p.est;
+  return Tab((c ? q.est : p.est), (c ? q.t : p.t));
+}
+// The best of three tables for 8 lumas in [lo, hi] against a base of luma o.
+Tab tables(vec4 l0, vec4 l1, float lo, float hi, float o) {
+  vec4 u0 = abs(l0 - o);
+  vec4 u1 = abs(l1 - o);
+  float su = hsum(u0 + u1);
+  // Three times the large modifiers; 24 times the midpoints of the small ones.
+  uint far = rank7(max(hi - o, o - lo), vec4(24.0, 51.0, 87.0, 126.0) * LV, vec3(180.0, 240.0, 318.0) * LV);
+  uint mid = rank7(su, vec4(84.0, 168.0, 264.0, 372.0) * LV, vec3(504.0, 684.0, 960.0) * LV);
+  Tab r = better(table(u0, u1, su, far), table(u0, u1, su, max(far, 1u) - 1u));
+  return better(r, table(u0, u1, su, mid));
+}
+
+// Decoded base colour: 5-bit codes expand to 8q + ⌊q/4⌋, 4-bit ones to 17q.
+vec3 expand(vec3 c, bool wide) { return (wide ? c * 8.0 + floor(c * 0.25) : c * 17.0) * LV; }
+
+// One half: lumas l0, l1 (two quads), colour mean mu (relative to m) and its
+// codes c. Fields: the better of the two bases, then the unshifted one.
+struct Half { float est; uint t; vec3 c; float lum; float est0; uint t0; float lum0; };
+Half fit_half(vec4 l0, vec4 l1, vec3 mu, vec3 m, vec3 c, bool wide) {
+  vec4 mn = min(l0, l1);
+  vec4 mx = max(l0, l1);
+  float lo = min(min(mn.x, mn.y), min(mn.z, mn.w));
+  float hi = max(max(mx.x, mx.y), max(mx.z, mx.w));
+  vec3 b0 = expand(c, wide) - m;
+  vec3 e0 = b0 - mu;
+  float lum0 = sum3(b0);
+  Tab p = tables(l0, l1, lo, hi, lum0);
+  float est0 = 8.0 * dot(e0, e0) + p.est;
+  float g = (lo + hi > lum0 + lum0 ? 1.0 : (-1.0));
+  vec3 c1 = clamp(c + g, vec3(0.0), vec3((wide ? 31.0 : 15.0)));
+  vec3 b1 = expand(c1, wide) - m;
+  vec3 e1 = b1 - mu;
+  float lum1 = sum3(b1);
+  Tab q = tables(l0, l1, lo, hi, lum1);
+  float est1 = 8.0 * dot(e1, e1) + q.est;
+  bool s = est1 < est0;
+  return Half((s ? est1 : est0), (s ? q.t : p.t), (s ? c1 : c), (s ? lum1 : lum0), est0, p.t, lum0);
+}
+
+// One index plane: texel (x, y) of the block is bit 4x + y, so a quad fills
+// bits 0, 1, 4 and 5 of its corner.
+const vec4 BITS = vec4(2.0, 32.0, 16.0, 1.0);
+float quad_bits(bvec4 b) { return hsum(mix(vec4(0.0), BITS, b)); }
+uint plane(bvec4 b0, bvec4 b1, bvec4 b2, bvec4 b3) {
+  vec4 q = vec4(quad_bits(b0), quad_bits(b1), quad_bits(b2), quad_bits(b3));
+  return uint(dot(q, vec4(1.0, 256.0, 4.0, 1024.0)));
+}
+
+// A channel's 5-bit base and signed 3-bit delta in the ETC1 view, as x >> 3
+// and x & 7: true if they sum below 0. (v ^ 4) − 4 is the signed delta.
+bool below(uint x) { return (x >> 3u) + ((x & 7u) ^ 4u) < 4u; }
 
 uint bswap(uint x) {
   uint t = ((x & 0x00ff00ffu) << 8u) | ((x >> 8u) & 0x00ff00ffu);
   return (t << 16u) | (t >> 16u);
 }
 
-// One column's four index bits at bit offset `at` (unrolled by the caller:
-// a runtime column index would make col[] indexable memory).
-uint indexBits(bvec4 b, uint at) {
-  return ((b.x ? 1u : 0u) | (b.y ? 2u : 0u) | (b.z ? 4u : 0u) | (b.w ? 8u : 0u)) << at;
+// One 2×2 quad, one vec4 per channel: x = (0,1), y = (1,1), z = (1,0),
+// w = (0,0) (textureGather component order, as in the WGSL).
+struct Quad { vec4 r; vec4 g; vec4 b; };
+vec4 texel(ivec2 p) {
+  ivec2 c = min(p, uSrcSize - ivec2(1));
+  return texelFetch(uSrc, ivec2(c.x, (uFlipY != 0) ? (uSrcSize.y - 1 - c.y) : c.y), 0);
 }
-
-float max4(vec4 v) {
-  return max(max(v.x, v.y), max(v.z, v.w));
-}
-
-// Base colours from subblock SUMS (8 texels each, unit domain: 31·255/2040
-// = 3.875, 15·255/2040 = 1.875): codes (as floats) and their 8-bit
-// expansions. Differential mode when the 5-bit codes are within the 3-bit
-// delta range, else individual 4-bit.
-struct Bases { vec3 c0; vec3 c1; vec3 b0; vec3 b1; bool diff; };
-Bases quantiseBases(vec3 sum0, vec3 sum1) {
-  vec3 q0 = floor(sum0 * 3.875 + 0.5);
-  vec3 q1 = floor(sum1 * 3.875 + 0.5);
-  vec3 d = q1 - q0;
-  Bases o;
-  o.diff = all(greaterThanEqual(d, vec3(-4.0))) && all(lessThanEqual(d, vec3(3.0)));
-  vec3 i0 = floor(sum0 * 1.875 + 0.5);
-  vec3 i1 = floor(sum1 * 1.875 + 0.5);
-  o.c0 = o.diff ? q0 : i0;
-  o.c1 = o.diff ? q1 : i1;
-  float k = o.diff ? 8.25 : 17.0;
-  o.b0 = floor(o.c0 * k);
-  o.b1 = floor(o.c1 * k);
-  return o;
-}
-
-// Subblock error (×3) of table t under the threshold rule, in min form
-// summed as 4(a3² + b3²) − (a3 + b3)·sad − ½·Σ|x| (min(0, x) = (x − |x|)/2).
-float tableScore(vec4 au, vec4 av, float sad, uint t) {
-  vec4 k = TAB[int(t)];
-  vec4 xu = au * k.y + k.x;
-  vec4 xv = av * k.y + k.x;
-  return k.w * sad + k.z - 0.5 * dot(abs(xu) + abs(xv), ONE4);
-}
-
-// First table whose large modifier reaches mx — a binary search over the 7
-// thresholds.
-uint coverTable(float mx) {
-  bool s1 = mx > 126.0;
-  bool s2 = mx > (s1 ? 240.0 : 51.0);
-  bool s3 = mx > (s1 ? (s2 ? 318.0 : 180.0) : (s2 ? 87.0 : 24.0));
-  return (s1 ? 4u : 0u) + (s2 ? 2u : 0u) + (s3 ? 1u : 0u);
-}
-
-// Both subblocks of one flip (lumas u, v against base luma lb): cover
-// tables and their scores, then the lower neighbours behind ONE branch —
-// skipped when both covers are table 0 (the lower neighbour IS the cover).
-struct PairOut { uint t0; uint t1; float acc; };
-PairOut sbPair(vec4 u0, vec4 v0, float lb0, vec4 u1, vec4 v1, float lb1) {
-  vec4 au0 = abs(u0 - lb0);
-  vec4 av0 = abs(v0 - lb0);
-  vec4 au1 = abs(u1 - lb1);
-  vec4 av1 = abs(v1 - lb1);
-  float sad0 = dot(au0 + av0, ONE4);
-  float sad1 = dot(au1 + av1, ONE4);
-  uint c0 = coverTable(max(max4(au0), max4(av0)));
-  uint c1 = coverTable(max(max4(au1), max4(av1)));
-  float hi0 = tableScore(au0, av0, sad0, c0);
-  float hi1 = tableScore(au1, av1, sad1, c1);
-  PairOut o = PairOut(c0, c1, hi0 + hi1);
-  if (c0 != 0u || c1 != 0u) {
-    uint l0 = max(c0, 1u) - 1u;
-    uint l1 = max(c1, 1u) - 1u;
-    float lo0 = tableScore(au0, av0, sad0, l0);
-    float lo1 = tableScore(au1, av1, sad1, l1);
-    bool w0 = lo0 <= hi0;
-    bool w1 = lo1 <= hi1;
-    o.t0 = w0 ? l0 : c0;
-    o.t1 = w1 ? l1 : c1;
-    o.acc = (w0 ? lo0 : hi0) + (w1 ? lo1 : hi1);
-  }
-  return o;
-}
-
-// One flip's fit: base quantisation + table search, and its estimate
-// (Σ||p||² omitted; sums in the unit domain, hence 2·255 = 510).
-struct FlipFit { float est; Bases bases; float lb0; float lb1; uint t0; uint t1; };
-FlipFit fitFlip(vec4 s0u, vec4 s0v, vec4 s1u, vec4 s1v, vec3 sum0, vec3 sum1) {
-  FlipFit o;
-  o.bases = quantiseBases(sum0, sum1);
-  vec3 b0 = o.bases.b0;
-  vec3 b1 = o.bases.b1;
-  o.lb0 = b0.r + b0.g + b0.b;
-  o.lb1 = b1.r + b1.g + b1.b;
-  PairOut pp = sbPair(s0u, s0v, o.lb0, s1u, s1v, o.lb1);
-  o.t0 = pp.t0;
-  o.t1 = pp.t1;
-  o.est = dot(b0, 8.0 * b0 - 510.0 * sum0) + dot(b1, 8.0 * b1 - 510.0 * sum1) + pp.acc * (1.0 / 3.0);
-  return o;
-}
-
-// fitFlip for exactly-gray blocks (r = g = b): the same arithmetic on one
-// channel; sum0/sum1 are one channel's subblock sums, as exact integers.
-FlipFit fitGray(vec4 s0u, vec4 s0v, vec4 s1u, vec4 s1v, float sum0, float sum1) {
-  FlipFit o;
-  float q0 = floor(sum0 * (31.0 / 2040.0) + 0.5);
-  float q1 = floor(sum1 * (31.0 / 2040.0) + 0.5);
-  float d = q1 - q0;
-  bool diff = d >= -4.0 && d <= 3.0;
-  float i0 = floor(sum0 * (15.0 / 2040.0) + 0.5);
-  float i1 = floor(sum1 * (15.0 / 2040.0) + 0.5);
-  float c0 = diff ? q0 : i0;
-  float c1 = diff ? q1 : i1;
-  o.bases.diff = diff;
-  o.bases.c0 = vec3(c0);
-  o.bases.c1 = vec3(c1);
-  float k = diff ? 8.25 : 17.0;
-  float b0 = floor(c0 * k);
-  float b1 = floor(c1 * k);
-  o.bases.b0 = vec3(b0);
-  o.bases.b1 = vec3(b1);
-  o.lb0 = 3.0 * b0;
-  o.lb1 = 3.0 * b1;
-  PairOut pp = sbPair(s0u, s0v, o.lb0, s1u, s1v, o.lb1);
-  o.t0 = pp.t0;
-  o.t1 = pp.t1;
-  o.est = 3.0 * (b0 * (8.0 * b0 - 2.0 * sum0) + b1 * (8.0 * b1 - 2.0 * sum1)) + pp.acc * (1.0 / 3.0);
-  return o;
-}
-
-vec3 fetchRGB(ivec2 p) {
-  int sy = (uFlipY != 0) ? (uSrcSize.y - 1 - p.y) : p.y;
-  return texelFetch(uSrc, ivec2(p.x, sy), 0).rgb;
-}
-
-// Blocks straddling the edge of a non-multiple-of-4 image: texel loads
-// clamped to the last real texel.
-vec3 fetchRGBClamped(ivec2 p) {
-  return fetchRGB(min(p, uSrcSize - ivec2(1)));
-}
-
-// One 2×2 quad at top-left p: per-texel luma (gather order, exact 0..765),
-// unit-domain channel sums, and the sums of its right column and bottom row
-// (the planar moments' local parts), and whether R = G = B in all four texels.
-struct Quad { vec4 l; vec3 s; vec3 right; vec3 bottom; bool gray; };
-Quad makeQuad(vec3 cw, vec3 cz, vec3 cx, vec3 cy) {
-  vec4 r = vec4(cx.r, cy.r, cz.r, cw.r);
-  vec4 g = vec4(cx.g, cy.g, cz.g, cw.g);
-  vec4 b = vec4(cx.b, cy.b, cz.b, cw.b);
-  Quad o;
-  // Rounded: GLSL ES 3.00 has no fma(), and fast-math may factor the three
-  // exact products into (r + g + b)·255, which is not exact.
-  o.l = roundEven((r + g + b) * 255.0);
-  o.right = vec3(r.z + r.y, g.z + g.y, b.z + b.y);
-  o.s = o.right + vec3(r.w + r.x, g.w + g.x, b.w + b.x);
-  o.bottom = vec3(r.x + r.y, g.x + g.y, b.x + b.y);
-  o.gray = all(equal(r, g)) && all(equal(g, b));
-  return o;
-}
-Quad fetchQuad(ivec2 p) {
-  return makeQuad(fetchRGB(p), fetchRGB(p + ivec2(1, 0)), fetchRGB(p + ivec2(0, 1)), fetchRGB(p + ivec2(1, 1)));
-}
-Quad fetchQuadClamped(ivec2 p) {
-  return makeQuad(
-    fetchRGBClamped(p),
-    fetchRGBClamped(p + ivec2(1, 0)),
-    fetchRGBClamped(p + ivec2(0, 1)),
-    fetchRGBClamped(p + ivec2(1, 1))
-  );
+Quad load_quad(ivec2 p) {
+  vec4 x = texel(p + ivec2(0, 1));
+  vec4 y = texel(p + ivec2(1, 1));
+  vec4 z = texel(p + ivec2(1, 0));
+  vec4 w = texel(p);
+  return Quad(vec4(x.r, y.r, z.r, w.r), vec4(x.g, y.g, z.g, w.g), vec4(x.b, y.b, z.b, w.b));
 }
 
 void main() {
   ivec2 base = ivec2(gl_FragCoord.xy) * 4;
 
-  // Luma by column: col[x][y]. Quadrant q = (x >= 2) | (y >= 2) << 1.
-  vec4 col[4];
-  vec3 qsum[4];
-  // Planar right-hand sides: Σ x·p and Σ y·p (all sums in the unit domain).
-  vec3 sxp = vec3(0.0);
-  vec3 syp = vec3(0.0);
-  // Exactly gray: R = G = B in every texel — then R and B planar corners
-  // coincide (same 6-bit code).
-  bool gray;
-  if (base.x + 4 <= uSrcSize.x && base.y + 4 <= uSrcSize.y) {
-    Quad q0 = fetchQuad(base);
-    Quad q1 = fetchQuad(base + ivec2(2, 0));
-    Quad q2 = fetchQuad(base + ivec2(0, 2));
-    Quad q3 = fetchQuad(base + ivec2(2, 2));
-    qsum[0] = q0.s;
-    qsum[1] = q1.s;
-    qsum[2] = q2.s;
-    qsum[3] = q3.s;
-    sxp = (q0.right + q1.right) + (q2.right + q3.right) + 2.0 * (q1.s + q3.s);
-    syp = (q0.bottom + q1.bottom) + (q2.bottom + q3.bottom) + 2.0 * (q2.s + q3.s);
-    col[0] = vec4(q0.l.w, q0.l.x, q2.l.w, q2.l.x);
-    col[1] = vec4(q0.l.z, q0.l.y, q2.l.z, q2.l.y);
-    col[2] = vec4(q1.l.w, q1.l.x, q3.l.w, q3.l.x);
-    col[3] = vec4(q1.l.z, q1.l.y, q3.l.z, q3.l.y);
-    gray = q0.gray && q1.gray && q2.gray && q3.gray;
+  // The block as four 2×2 quads per channel (quad 1 = top right, 2 = bottom
+  // left, 3 = bottom right). Edge blocks repeat the last row / column.
+  Quad k0 = load_quad(base); vec4 r0 = k0.r; vec4 g0 = k0.g; vec4 b0 = k0.b;
+  Quad k1 = load_quad(base + ivec2(2, 0)); vec4 r1 = k1.r; vec4 g1 = k1.g; vec4 b1 = k1.b;
+  Quad k2 = load_quad(base + ivec2(0, 2)); vec4 r2 = k2.r; vec4 g2 = k2.g; vec4 b2 = k2.b;
+  Quad k3 = load_quad(base + ivec2(2, 2)); vec4 r3 = k3.r; vec4 g3 = k3.g; vec4 b3 = k3.b;
+
+  // Deviations from the mean, 255/16 of the unit range.
+  vec3 m = floor(vec3(bsum(r0, r1, r2, r3), bsum(g0, g1, g2, g3), bsum(b0, b1, b2, b3)) * 63.75 + 0.5) * (1.0 / 64.0);
+  vec4 dr0 = r0 * 15.9375 - m.x; vec4 dr1 = r1 * 15.9375 - m.x; vec4 dr2 = r2 * 15.9375 - m.x; vec4 dr3 = r3 * 15.9375 - m.x;
+  vec4 dg0 = g0 * 15.9375 - m.y; vec4 dg1 = g1 * 15.9375 - m.y; vec4 dg2 = g2 * 15.9375 - m.y; vec4 dg3 = g3 * 15.9375 - m.y;
+  vec4 db0 = b0 * 15.9375 - m.z; vec4 db1 = b1 * 15.9375 - m.z; vec4 db2 = b2 * 15.9375 - m.z; vec4 db3 = b3 * 15.9375 - m.z;
+  vec4 l0 = dr0 + dg0 + db0; vec4 l1 = dr1 + dg1 + db1; vec4 l2 = dr2 + dg2 + db2; vec4 l3 = dr3 + dg3 + db3;
+  float vrr = (dot(dr0, dr0) + dot(dr1, dr1)) + (dot(dr2, dr2) + dot(dr3, dr3));
+  float vgg = (dot(dg0, dg0) + dot(dg1, dg1)) + (dot(dg2, dg2) + dot(dg3, dg3));
+  float vbb = (dot(db0, db0) + dot(db1, db1)) + (dot(db2, db2) + dot(db3, db3));
+  float total = vrr + vgg + vbb;
+  // Sums over the right and the bottom half, and what m is off by.
+  vec4 hr = dr1 + dr3; vec4 hg = dg1 + dg3; vec4 hb = db1 + db3;
+  vec4 vr = hr + (dr0 + dr2); vec4 vg = hg + (dg0 + dg2); vec4 vb = hb + (db0 + db2);
+  vec3 right = vec3(hsum(hr), hsum(hg), hsum(hb));
+  vec3 bottom = vec3(hsum(dr2 + dr3), hsum(dg2 + dg3), hsum(db2 + db3));
+  vec3 dm = vec3(hsum(vr), hsum(vg), hsum(vb)) * (1.0 / 16.0);
+
+  // ------------------------------------------------------------ planar --
+  // gx = Σx·d and gy = Σy·d about the true mean; corners O, H, V relative to
+  // m; e* = rounding errors of the decoded corners.
+  vec3 gx = vec3(vr.y + vr.z, vg.y + vg.z, vb.y + vb.z) + right * 2.0 - dm * 24.0;
+  vec3 gy = vec3(vr.x + vr.y, vg.x + vg.y, vb.x + vb.y) + bottom * 2.0 - dm * 24.0;
+  vec3 so = dm - (gx + gy) * 0.075;
+  vec3 sh = dm + gx * 0.125 - gy * 0.075;
+  vec3 sv = dm + gy * 0.125 - gx * 0.075;
+  // 6-bit codes expand to 4q + ⌊q/16⌋, 7-bit ones to 2q + ⌊q/64⌋.
+  vec3 top = vec3(63.0, 127.0, 63.0);
+  vec3 x1 = vec3(4.0, 2.0, 4.0);
+  vec3 x0 = vec3(1.0 / 16.0, 1.0 / 64.0, 1.0 / 16.0);
+  vec3 qo = encode3(m + so, top);
+  vec3 qh = encode3(m + sh, top);
+  vec3 eo = (qo * x1 + floor(qo * x0)) * LV - m - so;
+  vec3 eh = (qh * x1 + floor(qh * x0)) * LV - m - sh;
+  vec3 qv = encode3(m + sv - eh * (4.5 / 7.0), top);
+  vec3 ev = (qv * x1 + floor(qv * x0)) * LV - m - sv;
+  vec3 pe = (eo * eo + eh * eh + ev * ev) * 3.5 + eo * (eh + ev) * 0.5 + eh * ev * 4.5;
+  // Plus 8 levels² for the rounding of the interpolated samples.
+  float planar_est = total - (dot(gx, gx) + dot(gy, gy)) * 0.05 + sum3(pe) + 8.0 * LV * LV;
+
+  // -------------------------------------------------------------- ETC1 --
+  // Either flip's halves are pairs of whole quads: 0, 2 | 1, 3 or 0, 1 | 2, 3.
+  float lr = sum3(right);
+  float lb = sum3(bottom);
+  bool flip = 0.9 * lb * lb - 3.0 * dot(bottom, bottom) < 0.9 * lr * lr - 3.0 * dot(right, right);
+  vec3 mu1 = (flip ? bottom : right) * 0.125;
+  vec3 mu0 = dm * 2.0 - mu1;
+  // Differential mode if the 5-bit codes are within the 3-bit delta range.
+  vec3 w0 = encode3(m + mu0, vec3(31.0));
+  vec3 w1 = encode3(m + mu1, vec3(31.0));
+  vec3 wd = w1 - w0;
+  bool wide = all(greaterThanEqual(wd, vec3(-4.0))) && all(lessThanEqual(wd, vec3(3.0)));
+  vec3 n0 = (wide ? w0 : encode3(m + mu0, vec3(15.0)));
+  vec3 n1 = (wide ? w1 : encode3(m + mu1, vec3(15.0)));
+  Half s0 = fit_half(l0, (flip ? l1 : l2), mu0, m, n0, wide);
+  Half s1 = fit_half((flip ? l2 : l1), l3, mu1, m, n1, wide);
+  // The shifted codes must still fit the delta.
+  vec3 sd = s1.c - s0.c;
+  bool ok = !wide || (all(greaterThanEqual(sd, vec3(-4.0))) && all(lessThanEqual(sd, vec3(3.0))));
+  float etc_est = total - (dot(mu0, mu0) + dot(mu1, mu1)) * 8.0 + (ok ? s0.est + s1.est : s0.est0 + s1.est0);
+
+  uint hi = 0u;
+  uint lo = 0u;
+  if (etc_est <= planar_est) {
+    vec3 c0 = (ok ? s0.c : n0);
+    vec3 c1 = (ok ? s1.c : n1);
+    uint t0 = (ok ? s0.t : s0.t0);
+    uint t1 = (ok ? s1.t : s1.t0);
+    float lum0 = (ok ? s0.lum : s0.lum0);
+    float lum1 = (ok ? s1.lum : s1.lum0);
+    // A byte per channel: base5 · 8 + (delta & 7), or base4a · 16 + base4b.
+    vec3 cd = c1 - c0;
+    uvec3 f = uvec3((wide ? c0 * 8.0 + mix(cd, cd + 8.0, lessThan(cd, vec3(0.0))) : c0 * 16.0 + c1));
+    hi = (f.x << 24u) | (f.y << 16u) | (f.z << 8u) | (t0 << 5u) | (t1 << 2u) | (wide ? 2u : 0u) | (flip ? 1u : 0u);
+    // Low plane: large modifier. High plane: negative.
+    float k0 = sum2(mods(t0)) * 1.5;
+    float k1 = sum2(mods(t1)) * 1.5;
+    vec4 d0 = l0 - lum0;
+    vec4 d1 = l1 - (flip ? lum0 : lum1);
+    vec4 d2 = l2 - (flip ? lum1 : lum0);
+    vec4 d3 = l3 - lum1;
+    lo = plane(greaterThan(abs(d0), vec4(k0)), greaterThan(abs(d1), vec4((flip ? k0 : k1))), greaterThan(abs(d2), vec4((flip ? k1 : k0))), greaterThan(abs(d3), vec4(k1)))
+          | (plane(lessThan(d0, vec4(0.0)), lessThan(d1, vec4(0.0)), lessThan(d2, vec4(0.0)), lessThan(d3, vec4(0.0))) << 16u);
   } else {
-    // Edge blocks: the same quads from clamped loads (no runtime-indexed
-    // col/qsum writes).
-    Quad q0 = fetchQuadClamped(base);
-    Quad q1 = fetchQuadClamped(base + ivec2(2, 0));
-    Quad q2 = fetchQuadClamped(base + ivec2(0, 2));
-    Quad q3 = fetchQuadClamped(base + ivec2(2, 2));
-    qsum[0] = q0.s;
-    qsum[1] = q1.s;
-    qsum[2] = q2.s;
-    qsum[3] = q3.s;
-    sxp = (q0.right + q1.right) + (q2.right + q3.right) + 2.0 * (q1.s + q3.s);
-    syp = (q0.bottom + q1.bottom) + (q2.bottom + q3.bottom) + 2.0 * (q2.s + q3.s);
-    col[0] = vec4(q0.l.w, q0.l.x, q2.l.w, q2.l.x);
-    col[1] = vec4(q0.l.z, q0.l.y, q2.l.z, q2.l.y);
-    col[2] = vec4(q1.l.w, q1.l.x, q3.l.w, q3.l.x);
-    col[3] = vec4(q1.l.z, q1.l.y, q3.l.z, q3.l.y);
-    gray = q0.gray && q1.gray && q2.gray && q3.gray;
+    uvec3 o = uvec3(qo);
+    uvec3 i = uvec3(qh);
+    uvec3 j = uvec3(qv);
+    // In the ETC1 view R and G must stay in range (bits 31 and 23 are free
+    // for that) and B must not: bits 15-13 = 111 with bit 10 = 0, or 000
+    // with bit 10 = 1, whichever overflows.
+    uint rx = (o.x << 1u) | (o.y >> 6u);
+    uint gx7 = ((o.y & 63u) << 1u) | (o.z >> 5u);
+    hi = (below(rx) ? 0x80000000u : 0u) | (o.x << 25u) | ((o.y + (o.y & 64u)) << 17u) | (below(gx7) ? 0x800000u : 0u)
+          | ((o.z & 32u) << 11u) | ((o.z & 24u) << 8u) | ((o.z & 7u) << 7u)
+          | (((o.z >> 3u) & 3u) + ((o.z >> 1u) & 3u) >= 4u ? 0xE000u : 0x400u) | (i.x + (i.x & 62u)) | 2u;
+    lo = (i.y << 25u) | (i.z << 19u) | (j.x << 13u) | (j.y << 6u) | j.z;
   }
 
-  vec3 total = (qsum[0] + qsum[1]) + (qsum[2] + qsum[3]);
-  // Right and bottom halves (subblock 1 of flip 0 / flip 1).
-  vec3 right = qsum[1] + qsum[3];
-  vec3 bottom = qsum[2] + qsum[3];
-
-  float planarEst;
-  vec3 qo;
-  vec3 qh;
-  vec3 qv;
-  uint bflip = 0u;
-  FlipFit sel;
-  if (gray) {
-    // Gray blocks resolve exact est ties (the two flips often tie), so their
-    // five unit-domain scalars are snapped back to the exact integers.
-    float tr = roundEven(total.r * 255.0);
-    float r1 = roundEven(right.r * 255.0);
-    float b1 = roundEven(bottom.r * 255.0);
-    // Planar on two channels: R and B share the 6-bit solve.
-    float rB = roundEven(sxp.r * 255.0) * 0.25;
-    float rC = roundEven(syp.r * 255.0) * 0.25;
-    float rA = tr - rB - rC;
-    float po = 0.2875 * rA - 0.0125 * rB - 0.0125 * rC;
-    float ph = -0.0125 * rA + 0.4875 * rB - 0.3125 * rC;
-    float pv = -0.0125 * rA - 0.3125 * rB + 0.4875 * rC;
-    vec2 pmax = vec2(63.0, 127.0);
-    vec2 qo2 = clamp(floor(po * (pmax / 255.0) + 0.5), vec2(0.0), pmax);
-    vec2 qh2 = clamp(floor(ph * (pmax / 255.0) + 0.5), vec2(0.0), pmax);
-    vec2 qv2 = clamp(floor(pv * (pmax / 255.0) + 0.5), vec2(0.0), pmax);
-    vec2 xk = vec2(4.0625, 2.015625);
-    vec2 eo = floor(qo2 * xk);
-    vec2 eh = floor(qh2 * xk);
-    vec2 ev = floor(qv2 * xk);
-    vec2 gram = 3.5 * (eo * eo + eh * eh + ev * ev) + 0.5 * eo * (eh + ev) + 4.5 * eh * ev;
-    vec2 pe = gram - 2.0 * (eo * rA + eh * rB + ev * rC);
-    planarEst = 2.0 * pe.x + pe.y + PLANAR_FUDGE;
-    qo = qo2.xyx;
-    qh = qh2.xyx;
-    qv = qv2.xyx;
-
-    float sum1a = r1;
-    float sum0a = tr - r1;
-    float sum1b = b1;
-    float sum0b = tr - b1;
-    sel = fitGray(col[0], col[1], col[2], col[3], sum0a, sum1a);
-    FlipFit alt = fitGray(
-      vec4(col[0].xy, col[1].xy),
-      vec4(col[2].xy, col[3].xy),
-      vec4(col[0].zw, col[1].zw),
-      vec4(col[2].zw, col[3].zw),
-      sum0b,
-      sum1b
-    );
-    if (alt.est < sel.est) {
-      sel = alt;
-      bflip = 1u;
+  // ------------------------------------------------------------- T / H --
+  float best = min(etc_est, planar_est);
+  if (best > 1000.0 * LV * LV) {
+    // Covariance of p − luma/6: with cl = C·1/6 it is C − cl_i − cl_j + Σcl/6.
+    float vrg = (dot(dr0, dg0) + dot(dr1, dg1)) + (dot(dr2, dg2) + dot(dr3, dg3));
+    float vrb = (dot(dr0, db0) + dot(dr1, db1)) + (dot(dr2, db2) + dot(dr3, db3));
+    float vgb = (dot(dg0, db0) + dot(dg1, db1)) + (dot(dg2, db2) + dot(dg3, db3));
+    vec3 cl = vec3(vrr + vrg + vrb, vrg + vgg + vgb, vrb + vgb + vbb) * (1.0 / 6.0);
+    float cc = sum3(cl) * (1.0 / 6.0);
+    vec3 vd = vec3(vrr, vgg, vbb) - cl * 2.0 + cc;
+    float vm = max(vd.x, max(vd.y, vd.z));
+    // Its largest column, turned into weights for p itself.
+    bool zr = vd.x == vm;
+    bool zg = vd.y == vm;
+    vec3 col = (zr ? vec3(vrr, vrg, vrb) - cl.x : (zg ? vec3(vrg, vgg, vgb) - cl.y : vec3(vrb, vgb, vbb) - cl.z)) - cl + cc;
+    vec3 cn = col * (1.0 / max(vm, 0.01));
+    vec3 ax = cn - sum3(cn) * (1.0 / 6.0);
+    // Cluster A is the texels beyond the mean, B the others.
+    bvec4 p0 = greaterThan(dr0 * ax.x + dg0 * ax.y + db0 * ax.z, vec4(0.0));
+    bvec4 p1 = greaterThan(dr1 * ax.x + dg1 * ax.y + db1 * ax.z, vec4(0.0));
+    bvec4 p2 = greaterThan(dr2 * ax.x + dg2 * ax.y + db2 * ax.z, vec4(0.0));
+    bvec4 p3 = greaterThan(dr3 * ax.x + dg3 * ax.y + db3 * ax.z, vec4(0.0));
+    vec4 f0 = mix(vec4(0.0), vec4(1.0), p0); vec4 f1 = mix(vec4(0.0), vec4(1.0), p1);
+    vec4 f2 = mix(vec4(0.0), vec4(1.0), p2); vec4 f3 = mix(vec4(0.0), vec4(1.0), p3);
+    float nA = bsum(f0, f1, f2, f3);
+    float nB = 16.0 - nA;
+    vec3 sA = vec3((dot(dr0, f0) + dot(dr1, f1)) + (dot(dr2, f2) + dot(dr3, f3)), (dot(dg0, f0) + dot(dg1, f1)) + (dot(dg2, f2) + dot(dg3, f3)), (dot(db0, f0) + dot(db1, f1)) + (dot(db2, f2) + dot(db3, f3)));
+    float iA = 1.0 / max(nA, 1.0);
+    float iB = 1.0 / max(nB, 1.0);
+    vec3 mA = sA * iA;
+    vec3 mB = -sA * iB;
+    // Their means as RGB444 codes, decoded colours, and the variance left.
+    vec3 cA = encode3(m + mA, vec3(15.0));
+    vec3 cB = encode3(m + mB, vec3(15.0));
+    vec3 zA = cA * (17.0 * LV) - m;
+    vec3 zB = cB * (17.0 * LV) - m;
+    vec3 eA = zA - mA;
+    vec3 eB = zB - mB;
+    float left = total - dot(sA, mA - mB) + (nA * dot(eA, eA) + nB * dot(eB, eB));
+    // Luma deviations from the own cluster's colour.
+    vec4 yA = vec4(sum3(zA));
+    vec4 yB = vec4(sum3(zB));
+    vec4 d0 = l0 - mix(yB, yA, p0); vec4 d1 = l1 - mix(yB, yA, p1);
+    vec4 d2 = l2 - mix(yB, yA, p2); vec4 d3 = l3 - mix(yB, yA, p3);
+    vec4 u0 = abs(d0); vec4 u1 = abs(d1); vec4 u2 = abs(d2); vec4 u3 = abs(d3);
+    float uA = (dot(u0, f0) + dot(u1, f1)) + (dot(u2, f2) + dot(u3, f3));
+    float uB = bsum(u0, u1, u2, u3) - uA;
+    // H: both clusters ± one distance.
+    uint tH = nearest_dist((uA + uB) * (1.0 / 48.0));
+    float xH = dist(tH);
+    float estH = (48.0 * xH - 2.0 * (uA + uB)) * xH;
+    // T: one cluster on 0, ± a distance (1.2 times its mean deviation; the
+    // texels nearer 0 take 0), the other one flat.
+    uint tA = nearest_dist(uA * iA * 0.4);
+    uint tB = nearest_dist(uB * iB * 0.4);
+    float xA = dist(tA);
+    float xB = dist(tB);
+    vec4 kA = vec4(1.5 * xA);
+    vec4 kB = vec4(1.5 * xB);
+    vec4 v0 = max(u0 - mix(kB, kA, p0), vec4(0.0)); vec4 v1 = max(u1 - mix(kB, kA, p1), vec4(0.0));
+    vec4 v2 = max(u2 - mix(kB, kA, p2), vec4(0.0)); vec4 v3 = max(u3 - mix(kB, kA, p3), vec4(0.0));
+    float vA = (dot(v0, f0) + dot(v1, f1)) + (dot(v2, f2) + dot(v3, f3));
+    float vB = bsum(v0, v1, v2, v3) - vA;
+    float estA = (-2.0) * xA * vA;
+    float estB = (-2.0) * xB * vB;
+    bool useA = estA < estB;
+    float estT = min(estA, estB);
+    if (left + min(estH, estT) < best) {
+      bool isT = estT < estH;
+      uvec3 a = uvec3(cA);
+      uvec3 b = uvec3(cB);
+      // T: colour 1 is the flat cluster (index 0), colour 2's indices are
+      // 1, 2, 3 = +, 0, −. H: indices 0, 1 are colour 1 +, −, and 2, 3
+      // colour 2 +, −; the distance's low bit is colour 1 ≥ colour 2.
+      bool a_ge_b = ((a.x << 8u) | (a.y << 4u) | a.z) >= ((b.x << 8u) | (b.y << 4u) | b.z);
+      bool aSecond = (isT ? useA : a_ge_b != ((tH & 1u) == 1u));
+      uvec3 c1 = (aSecond ? b : a);
+      uvec3 c2 = (aSecond ? a : b);
+      // Same trick as for planar: R has to leave the ETC1 range for T; for H
+      // R has to stay and G to leave.
+      if (isT) {
+        uint t = (useA ? tA : tB);
+        hi = ((c1.x >> 2u) + (c1.x & 3u) >= 4u ? 0xE0000000u : 0x04000000u) | ((c1.x & 12u) << 25u) | ((c1.x & 3u) << 24u) | (c1.y << 20u) | (c1.z << 16u)
+          | (c2.x << 12u) | (c2.y << 8u) | (c2.z << 4u) | ((t & 6u) << 1u) | 2u | (t & 1u);
+      } else {
+        hi = (below((c1.x << 3u) | (c1.y >> 1u)) ? 0x80000000u : 0u) | (c1.x << 27u) | ((c1.y >> 1u) << 24u)
+          | (((c1.y & 1u) << 1u) + (c1.z >> 3u) + ((c1.z >> 1u) & 3u) >= 4u ? 0xE00000u : 0x40000u)
+          | ((c1.y & 1u) << 20u) | ((c1.z & 8u) << 16u) | ((c1.z & 7u) << 15u)
+          | (c2.x << 11u) | (c2.y << 7u) | (c2.z << 3u) | (tH & 4u) | 2u | ((tH >> 1u) & 1u);
+      }
+      vec4 k = (isT ? (useA ? kA : kB) : vec4(0.0));
+      bvec4 two = bvec4(aSecond);
+      bvec4 o0 = equal(p0, two); bvec4 o1 = equal(p1, two); bvec4 o2 = equal(p2, two); bvec4 o3 = equal(p3, two);
+      bvec4 q = bvec4(isT);
+      lo = plane(bvec4(mix(vec4(lessThan(d0, k)), vec4(vec4(o0) * vec4((greaterThan(u0, k)))), q)), bvec4(mix(vec4(lessThan(d1, k)), vec4(vec4(o1) * vec4((greaterThan(u1, k)))), q)), bvec4(mix(vec4(lessThan(d2, k)), vec4(vec4(o2) * vec4((greaterThan(u2, k)))), q)), bvec4(mix(vec4(lessThan(d3, k)), vec4(vec4(o3) * vec4((greaterThan(u3, k)))), q)))
+          | (plane(bvec4(mix(vec4(o0), vec4(vec4(o0) * vec4((lessThanEqual(d0, k)))), q)), bvec4(mix(vec4(o1), vec4(vec4(o1) * vec4((lessThanEqual(d1, k)))), q)), bvec4(mix(vec4(o2), vec4(vec4(o2) * vec4((lessThanEqual(d2, k)))), q)), bvec4(mix(vec4(o3), vec4(vec4(o3) * vec4((lessThanEqual(d3, k)))), q))) << 16u);
     }
-  } else {
-    // LSQ plane in closed form (constant inverse Gram matrix), estimated with
-    // the quantised, clamped corners: −2·θ·rhs + θᵀGθ (unit domain: the
-    // corner clamp is a saturate, rhs is scaled back by 255).
-    vec3 rB = sxp * 0.25;
-    vec3 rC = syp * 0.25;
-    vec3 rA = total - rB - rC;
-    vec3 po = 0.2875 * rA - 0.0125 * rB - 0.0125 * rC;
-    vec3 ph = -0.0125 * rA + 0.4875 * rB - 0.3125 * rC;
-    vec3 pv = -0.0125 * rA - 0.3125 * rB + 0.4875 * rC;
-    vec3 pmax = vec3(63.0, 127.0, 63.0);
-    qo = floor(clamp(po, 0.0, 1.0) * pmax + 0.5);
-    qh = floor(clamp(ph, 0.0, 1.0) * pmax + 0.5);
-    qv = floor(clamp(pv, 0.0, 1.0) * pmax + 0.5);
-    // 6-bit expand (q<<2)|(q>>4) = floor(4.0625·q); 7-bit (q<<1)|(q>>6) = floor(2.015625·q).
-    vec3 xk = vec3(4.0625, 2.015625, 4.0625);
-    vec3 eo = floor(qo * xk);
-    vec3 eh = floor(qh * xk);
-    vec3 ev = floor(qv * xk);
-    vec3 mA = -510.0 * rA;
-    vec3 mB = -510.0 * rB;
-    vec3 mC = -510.0 * rC;
-    vec3 pe = eo * (3.5 * eo + 0.5 * (eh + ev) + mA) + eh * (3.5 * eh + 4.5 * ev + mB) + ev * (3.5 * ev + mC);
-    planarEst = dot(pe, ONE3) + PLANAR_FUDGE;
-
-    // Flip 0 splits columns (subblock 1 = right half), flip 1 splits rows
-    // (subblock 1 = bottom half). Per flip, the preselect residual minus
-    // flip-independent terms, in half-difference form: (κ·δ² − 3·||Δ||²)/48
-    // with Δ = s0 − s1, δ = Σ_c Δ_c.
-    vec3 da = total - 2.0 * right;
-    vec3 db = total - 2.0 * bottom;
-    float la = dot(da, ONE3);
-    float lb = dot(db, ONE3);
-    float resA = KAPPA * la * la - 3.0 * dot(da, da);
-    float resB = KAPPA * lb * lb - 3.0 * dot(db, db);
-    bool fb = resB < resA;
-    bflip = fb ? 1u : 0u;
-    vec3 sum1 = fb ? bottom : right;
-    // sbPair is order-blind within a subblock: only two half-column pairs
-    // swap between the flips.
-    vec4 cz = vec4(col[0].zw, col[1].zw);
-    vec4 cx = vec4(col[2].xy, col[3].xy);
-    sel = fitFlip(
-      vec4(col[0].xy, col[1].xy),
-      fb ? cx : cz,
-      vec4(col[2].zw, col[3].zw),
-      fb ? cz : cx,
-      total - sum1,
-      sum1
-    );
-  }
-
-  // ------------------------------------------------------------ packing --
-  uint hi;
-  uint lo;
-  if (sel.est <= planarEst) {
-    uint t0 = sel.t0;
-    uint t1 = sel.t1;
-    // Per channel byte: differential = base5 << 3 | (delta & 7), individual
-    // = base4a << 4 | base4b — built in float, converted once (MAGIC).
-    bool dfl = sel.bases.diff;
-    vec3 dd = sel.bases.c1 - sel.bases.c0;
-    vec3 ddw = mix(dd, dd + 8.0, lessThan(dd, vec3(0.0)));
-    vec3 low = dfl ? ddw : sel.bases.c1;
-    uvec3 bytes = floatBitsToUint(sel.bases.c0 * (dfl ? 8.0 : 16.0) + low + MAGIC);
-    hi = (bytes.r << 24u) | (bytes.g << 16u) | (bytes.b << 8u) | (t0 << 5u) | (t1 << 2u) | (dfl ? 2u : 0u) | bflip;
-    // Wire indices, column by column (bit x·4 + y): flip 0 gives columns
-    // 0,1 subblock 0; flip 1 gives rows 0,1 (lanes x, y) subblock 0.
-    // LSB = large modifier, MSB = negative.
-    bool fb = bflip == 1u;
-    float lb0 = sel.lb0;
-    float lb1 = sel.lb1;
-    float th0 = THR[int(t0)];
-    float th1 = THR[int(t1)];
-    vec4 lbRows = vec4(lb0, lb0, lb1, lb1);
-    vec4 thRows = vec4(th0, th0, th1, th1);
-    vec4 lbL = fb ? lbRows : vec4(lb0);
-    vec4 lbR = fb ? lbRows : vec4(lb1);
-    vec4 thL = fb ? thRows : vec4(th0);
-    vec4 thR = fb ? thRows : vec4(th1);
-    vec4 d0 = col[0] - lbL;
-    vec4 d1 = col[1] - lbL;
-    vec4 d2 = col[2] - lbR;
-    vec4 d3 = col[3] - lbR;
-    uint lsb = indexBits(greaterThan(abs(d0), thL), 0u) | indexBits(greaterThan(abs(d1), thL), 4u)
-             | indexBits(greaterThan(abs(d2), thR), 8u) | indexBits(greaterThan(abs(d3), thR), 12u);
-    uint msb = indexBits(lessThan(d0, vec4(0.0)), 0u) | indexBits(lessThan(d1, vec4(0.0)), 4u)
-             | indexBits(lessThan(d2, vec4(0.0)), 8u) | indexBits(lessThan(d3, vec4(0.0)), 12u);
-    lo = lsb | (msb << 16u);
-  } else {
-    uvec4 pi = floatBitsToUint(vec4(qo, qh.r) + MAGIC) ^ uvec4(MAGIC_BITS);
-    uint ro = pi.x; uint go = pi.y; uint bo = pi.z; uint rh = pi.w;
-    // ETC1-view overflow fixes. R and G fields read as base + signed 3-bit
-    // delta (x >> 3, x & 7) must stay in [0, 31]: signed3(v) = (v ^ 4) − 4.
-    uint xr = (ro << 1u) | (go >> 6u);
-    uint xg = ((go & 63u) << 1u) | (bo >> 5u);
-    uint rFix = (xr >> 3u) + ((xr & 7u) ^ 4u) < 4u ? 0x80000000u : 0u;
-    uint gFix = (xg >> 3u) + ((xg & 7u) ^ 4u) < 4u ? 0x800000u : 0u;
-    // B must overflow: bits 47-45 = 111 with bit 42 = 0 when p + q >= 4,
-    // else 000 with bit 42 = 1.
-    uint bFix = ((bo >> 3u) & 3u) + ((bo >> 1u) & 3u) >= 4u ? 0xE000u : 0x400u;
-    // go + (go & 64) moves GO bit 6 up one place (bit 24; bit 23 is gFix);
-    // rh + (rh & 62) spreads RH around the diff bit.
-    hi = rFix | (ro << 25u) | ((go + (go & 64u)) << 17u) | gFix
-       | ((bo & 32u) << 11u) | ((bo & 24u) << 8u) | ((bo & 7u) << 7u) | bFix
-       | (rh + (rh & 62u)) | 2u;
-    // GH·2^25 | BH·2^19 | RV·2^13 | GV·2^6 | BV: two exact float field sums.
-    lo = (floatBitsToUint(qh.g * 64.0 + qh.b + MAGIC) << 19u)
-       | (floatBitsToUint((qv.r * 128.0 + qv.g) * 64.0 + qv.b + MAGIC) ^ MAGIC_BITS);
   }
 
   outColor = uvec4(bswap(hi), bswap(lo), 0u, 0u);

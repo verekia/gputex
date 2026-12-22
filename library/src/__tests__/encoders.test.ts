@@ -70,11 +70,12 @@ describe('f16 fast shader variants', () => {
     }
   })
 
-  it("ETC2's f16 module is the exact-value port (big sums stay f32)", () => {
+  it("ETC2's f16 and f32 modules are one text", () => {
     const view: AnyProto = Object.create(ETC2Encoder.prototype)
-    const src: string = view.wgslSourceFastF16()
-    expect(src).toContain('array<vec4<f16>, 4>')
-    expect(src).toContain('EXACT-VALUE f16')
+    const body = (src: string): string => src.slice(src.indexOf('struct Params'))
+    expect(view.wgslSource()).toContain('alias h = f32;')
+    expect(view.wgslSourceFastF16()).toContain('alias h = f16;')
+    expect(body(view.wgslSource())).toBe(body(view.wgslSourceFastF16()))
   })
 })
 
@@ -244,8 +245,8 @@ describe('ETC2Encoder', () => {
     expect(src).toContain('@compute')
     expect(src).toContain('@workgroup_size')
     // Sanity: the shader exposes the ETC2-specific helpers by name.
-    expect(src).toContain('fn sb_pair')
-    expect(src).toContain('fn quantise_bases')
+    expect(src).toContain('fn fit_half')
+    expect(src).toContain('fn plane')
     expect(src).toMatch(/planar/i)
   })
 })

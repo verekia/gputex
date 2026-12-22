@@ -79,25 +79,46 @@ describe('encodeETC2Block basics', () => {
     }
   })
 
-  it('never emits T or H, and the emitted mode reads back consistently', () => {
+  it('emits all five modes', () => {
     const rand = mulberry32(3)
-    for (let n = 0; n < 200; n++) {
-      // Mix of noise, flats and gradients so all emitted modes appear.
-      const kind = n % 3
+    const seen = { fast: new Set<string>(), high: new Set<string>() }
+    for (let n = 0; n < 400; n++) {
+      // Noise, flats, gradients and two-colour blocks. The colours of the
+      // last kind are random, so all branches of the T / H packing are hit.
+      const kind = n % 4
+      const other = [rand(), rand(), rand()]
+      const split = 1 + Math.floor(rand() * 65534)
       const px = new Float32Array(48)
       const base = [rand(), rand(), rand()]
       for (let k = 0; k < 16; k++) {
         const x = k & 3
         const y = k >> 2
         for (let c = 0; c < 3; c++) {
-          const v = kind === 0 ? rand() : kind === 1 ? base[c]! : base[c]! * 0.2 + (x / 6) * 0.4 + (y / 6) * 0.4
+          const v =
+            kind === 0
+              ? rand()
+              : kind === 1
+                ? base[c]!
+                : kind === 2
+                  ? base[c]! * 0.2 + (x / 6) * 0.4 + (y / 6) * 0.4
+                  : ((split >> k) & 1 ? base : other)[c]!
           px[k * 3 + c] = Math.min(1, Math.max(0, v))
         }
       }
       for (const quality of ['fast', 'high'] as const) {
-        const mode = readETC2Mode(encodeETC2Block(px, { quality }))
-        expect(['individual', 'differential', 'planar']).toContain(mode)
+        const block = encodeETC2Block(px, { quality })
+        seen[quality].add(readETC2Mode(block))
+        // A two-colour block costs at most its colours' RGB444 rounding
+        // (half a step is 8.5) plus the smallest offset: a wrongly packed
+        // field would miss by far more.
+        if (kind === 3) {
+          const decoded = decodeETC2Block(block)
+          for (let i = 0; i < 48; i++) expect(Math.abs(decoded[i]! - px[i]!) * 255).toBeLessThanOrEqual(12.5)
+        }
       }
+    }
+    for (const modes of Object.values(seen)) {
+      expect([...modes].sort()).toEqual(['H', 'T', 'differential', 'individual', 'planar'])
     }
   })
 
@@ -120,7 +141,7 @@ describe('encodeETC2Block basics', () => {
 
   it('splits a two-tone block along the correct axis via an ETC1 mode', () => {
     // Left half dark red, right half bright blue — a column split (flip=0)
-    // with per-subblock bases; T/H would fit too but aren't emitted.
+    // with per-subblock bases; which beats T / H's 4-bit colours.
     const px = new Float32Array(48)
     for (let k = 0; k < 16; k++) {
       const right = (k & 3) >= 2
@@ -156,7 +177,12 @@ describe('planar packing', () => {
     for (let n = 0; n < 500; n++) {
       const c6 = () => Math.floor(rand() * 64)
       const c7 = () => Math.floor(rand() * 128)
-      const cand = { o: [c6(), c7(), c6()], h: [c6(), c7(), c6()], v: [c6(), c7(), c6()], err: 0 }
+      const cand = {
+        o: [c6(), c7(), c6()],
+        h: [c6(), c7(), c6()],
+        v: [c6(), c7(), c6()],
+        err: 0,
+      }
       const block = packPlanar(cand)
       expect(readETC2Mode(block)).toBe('planar')
       // Round trip: the decoded output must equal the plane equation
@@ -177,7 +203,7 @@ describe('planar packing', () => {
   })
 })
 
-describe('decodeETC2Block: T and H modes (decode-only)', () => {
+describe('decodeETC2Block: T and H modes', () => {
   it('decodes a hand-crafted T-mode block', () => {
     // bits 63..56 = 1111 1011: don't-care bits set so the ETC1 R sum (31 + 3)
     // overflows → T. R1a = 3, R1b = 3 → R1 = 15; G1 = B1 = 0 → base1 = red.
