@@ -7,26 +7,34 @@
 // line-by-line:
 //
 //   • Single partition (no multi-subset fitting).
-//   • No dual-plane.
 //   • Endpoints either 8-bit (QUANT_256 — bit-replication is a no-op, so
-//     the stored byte equals the unquantised byte) or QUANT_192 (one trit
-//     + 6 bits per value, integer-sequence encoded — see below).
+//     the stored byte equals the unquantised byte) or one of three
+//     integer-sequence-encoded ranges: QUANT_192 (trit + 6 bits), QUANT_160
+//     (quint + 5 bits), QUANT_48 (trit + 4 bits) — see below.
 //   • Plain-bit weights; weight grid 4×4 (one weight per footprint texel,
-//     no upsampling).
+//     no upsampling), one or two weight planes.
 //   • Block classes chosen per block by content — the ASTC bit budget
 //     trades endpoint bits against weight bits, so a block should only pay
 //     for the endpoint channels it actually uses:
 //       gray + opaque   → CEM 0  (LDR luminance direct), 5-bit weights
 //                         (QUANT_32): 2×8 endpoint bits + 80 weight bits
-//       opaque          → CEM 8  (LDR RGB direct), one of two budgets:
-//                         3-bit weights (QUANT_8) + 6×8 endpoint bits, or
-//                         4-bit weights (QUANT_16) + 6 QUANT_192 values
-//                         (46 bits). The encoder below tries both and keeps
-//                         the lower error; the GPU encoders pick by the
-//                         block's colour span (exact endpoints win on
-//                         small spans, finer weights on wide ones).
-//       translucent     → CEM 12 (LDR RGBA direct), 2-bit weights
-//                         (QUANT_4): 8×8 endpoint bits + 32 weight bits
+//       opaque          → CEM 8  (LDR RGB direct), one of three budgets:
+//                           3-bit weights + 6×8 endpoint bits
+//                           4-bit weights + 6 QUANT_192 values (46 bits)
+//                           DUAL PLANE, 2 × 2-bit weights + 6 QUANT_160
+//                           values (44 bits)
+//       translucent     → CEM 12 (LDR RGBA direct), one of three budgets:
+//                           2-bit weights + 8×8 endpoint bits
+//                           3-bit weights + 8 QUANT_192 values (61 bits)
+//                           DUAL PLANE, 2 × 2-bit weights + 8 QUANT_48
+//                           values (45 bits)
+//     Dual plane gives one channel (any of R/G/B/A) its own weights; the
+//     other channels share the first plane. The encoder below tries every
+//     budget of a class — and every channel for dual plane — and keeps the
+//     lowest error. The GPU encoders decide from the block's covariance and
+//     never emit the 2-bit CEM 12 budget (QUANT_192 + 3-bit weights beats it
+//     on practically every block); it stays here as a candidate and so that
+//     older encodes decode.
 //     "gray" means every texel has R == G == B exactly in 8-bit;
 //     "opaque" means every texel has A == 255. A grayscale roughness/AO
 //     map gets a 32-level palette instead of 4 — the difference between
@@ -42,27 +50,38 @@
 // BLOCK LAYOUT (128 bits total, LSB-first, bit 0 = byte 0's bit 0)
 //
 //   bits [10:0]   block mode: 0x042 (QUANT_4), 0x053 (QUANT_8), 0x242
-//                 (QUANT_16) or 0x253 (QUANT_32) — all decode to a 4×4
-//                 single-plane weight grid, see derivation below
+//                 (QUANT_16), 0x253 (QUANT_32) — 4×4 single-plane weight
+//                 grids — or 0x442 (QUANT_4, dual plane), see derivation
+//                 below
 //   bits [12:11]  partition_count − 1 = 0 (one partition)
 //   bits [16:13]  CEM = 0, 8 or 12
 //   bits [17+]    endpoint data, v0 first:
 //                 CEM 0:  L0 L1, 8 bits each                   (ends at 33)
 //                 CEM 8:  R0 R1 G0 G1 B0 B1, 8 bits each       (ends at 65)
 //                         or QUANT_192 ISE (mode 0x242)        (ends at 63)
+//                         or QUANT_160 ISE (mode 0x442)        (ends at 61)
 //                 CEM 12: R0 R1 G0 G1 B0 B1 A0 A1, 8 bits each (ends at 81)
+//                         or QUANT_192 ISE (mode 0x053)        (ends at 78)
+//                         or QUANT_48 ISE (mode 0x442)         (ends at 62)
+//   bits [63:62]  dual plane only: the channel on the second weight plane
+//                 (0 = R … 3 = A), directly below the weights
 //   bits [..]     unused, zero
 //   top bits      weight data, growing DOWN from bit 127: bit j (LSB=0)
 //                 of weight k lives at block bit (127 − nBits·k − j).
 //                 QUANT_4: 32 bits (down to 96), QUANT_8: 48 (down to
 //                 80), QUANT_16: 64 (down to 64), QUANT_32: 80 (down to
-//                 48).
+//                 48). Dual plane interleaves the planes: stream entry 2k is
+//                 texel k's first-plane weight, 2k + 1 its second-plane
+//                 weight (QUANT_4: 64 bits, down to 64).
 //
 // The endpoint range is not stored: the decoder derives it as the largest
 // range whose ISE encoding of the CEM's values fits the bits left after
-// the weights. 128 − 17 − 48 (QUANT_8) = 63 → QUANT_256 for 6 values;
-// 128 − 17 − 64 (QUANT_16) = 47 → QUANT_192 (46 bits — QUANT_256 would
-// need 48).
+// the weights (and the 2 plane-selector bits). 128 − 17 − 48 (QUANT_8) = 63
+// → QUANT_256 for 6 values, QUANT_192 (61 bits) for 8; 128 − 17 − 64
+// (QUANT_16) = 47 → QUANT_192 (46 bits — QUANT_256 would need 48);
+// 128 − 17 − 64 − 2 (dual plane) = 45 → QUANT_160 for 6 values (44 bits),
+// QUANT_48 for 8 (45 bits). All seven combinations are cross-checked against
+// Arm's astcenc decoder on random blocks.
 //
 // QUANT_192 ENDPOINTS (ISE, one trit + 6 bits per value)
 //   Values are coded in groups of five: v0 bits, T[1:0], v1 bits, T[3:2],
@@ -76,6 +95,15 @@
 //   which yields every value ≤ 127 not ≡ 3 (mod 4) plus their mirror
 //   images 255 − u — 192 levels, hardware-verified on Apple M3.
 //
+// QUANT_48 (one trit + 4 bits, a = bit 0, dcb the rest) is the same with
+//   B = dcb000dcb, C = 22: lower half ⌊16.25·dcb + 5.5·trit⌋.
+//
+// QUANT_160 ENDPOINTS (one quint + 5 bits per value)
+//   Groups of three: v0 bits, Q[2:0], v1 bits, Q[4:3], v2 bits, Q[6:5],
+//   Q packing three quints (`encodeQuints` inverts the spec table).
+//   B = edcb0000e, C = 6: lower half 8·edcb + ⌊1.5·quint⌋. As above, bit 0
+//   mirrors the value to 255 − u.
+//
 // BLOCK MODE DERIVATION
 //   Using the decode formulas in Khronos DF spec §22.11 / ARM astc-encoder
 //   `decode_block_mode_2d`:
@@ -84,11 +112,12 @@
 //     where B = bits[8:7], A = bits[6:5]; H-flag = bit 9, D-flag = bit 10.
 //   For W = H = 4: B = 0, A = 2 (bit 6 set). The weight range comes from
 //   (R, H-flag): (4, 0) → QUANT_4, (7, 0) → QUANT_8, (4, 1) → QUANT_16,
-//   (7, 1) → QUANT_32.
+//   (7, 1) → QUANT_32. The D-flag doubles the weight planes.
 //     0x042 = 0b000_0100_0010: R = 100₂ = 4, H = 0 → QUANT_4
 //     0x053 = 0b000_0101_0011: R = 111₂ = 7, H = 0 → QUANT_8
 //     0x242 = 0b010_0100_0010: R = 100₂ = 4, H = 1 → QUANT_16
 //     0x253 = 0b010_0101_0011: R = 111₂ = 7, H = 1 → QUANT_32
+//     0x442 = 0b100_0100_0010: R = 100₂ = 4, H = 0, D = 1 → QUANT_4 × 2
 //
 // ENDPOINT ORDERING (avoiding blue contraction)
 //   The decoders for CEM 8 and CEM 12 branch on the RGB sum comparison:
@@ -136,6 +165,8 @@ const BLOCK_MODE_4x4_2BIT = 0x042
 const BLOCK_MODE_4x4_3BIT = 0x053
 const BLOCK_MODE_4x4_4BIT = 0x242
 const BLOCK_MODE_4x4_5BIT = 0x253
+/** 2-bit weights on two planes. */
+const BLOCK_MODE_4x4_DUAL = 0x442
 
 /** Color endpoint modes we emit (all "LDR, direct"). */
 const CEM_LUM_DIRECT = 0
@@ -151,7 +182,10 @@ const WEIGHT_UNQ_16: readonly number[] = Array.from({ length: 16 }, (_, w) => {
 })
 const WEIGHT_UNQ_32: readonly number[] = Array.from({ length: 32 }, (_, w) => (w <= 15 ? 2 * w : 2 * w + 2))
 
-/** Per-class packing description, keyed by CEM. */
+/** Endpoint ranges we use: plain bytes, or trit / quint ISE. */
+type EndpointRange = 256 | 192 | 160 | 48
+
+/** Per-class packing description. */
 interface BlockClass {
   cem: number
   blockMode: number
@@ -159,8 +193,9 @@ interface BlockClass {
   channels: readonly number[]
   weightBits: number
   unq: readonly number[]
-  /** Endpoint range: plain bytes (256) or trit-ISE QUANT_192. */
-  endpointRange: 256 | 192
+  endpointRange: EndpointRange
+  /** One channel gets its own weights (selector in bits 62–63). */
+  dualPlane: boolean
 }
 
 const CLASS_LUM: BlockClass = {
@@ -170,6 +205,7 @@ const CLASS_LUM: BlockClass = {
   weightBits: 5,
   unq: WEIGHT_UNQ_32,
   endpointRange: 256,
+  dualPlane: false,
 }
 const CLASS_RGB: BlockClass = {
   cem: CEM_RGB_DIRECT,
@@ -178,6 +214,7 @@ const CLASS_RGB: BlockClass = {
   weightBits: 3,
   unq: WEIGHT_UNQ_8,
   endpointRange: 256,
+  dualPlane: false,
 }
 const CLASS_RGB_Q192: BlockClass = {
   cem: CEM_RGB_DIRECT,
@@ -186,6 +223,16 @@ const CLASS_RGB_Q192: BlockClass = {
   weightBits: 4,
   unq: WEIGHT_UNQ_16,
   endpointRange: 192,
+  dualPlane: false,
+}
+const CLASS_RGB_DUAL: BlockClass = {
+  cem: CEM_RGB_DIRECT,
+  blockMode: BLOCK_MODE_4x4_DUAL,
+  channels: [0, 1, 2],
+  weightBits: 2,
+  unq: WEIGHT_UNQ_4,
+  endpointRange: 160,
+  dualPlane: true,
 }
 const CLASS_RGBA: BlockClass = {
   cem: CEM_RGBA_DIRECT,
@@ -194,6 +241,25 @@ const CLASS_RGBA: BlockClass = {
   weightBits: 2,
   unq: WEIGHT_UNQ_4,
   endpointRange: 256,
+  dualPlane: false,
+}
+const CLASS_RGBA_Q192: BlockClass = {
+  cem: CEM_RGBA_DIRECT,
+  blockMode: BLOCK_MODE_4x4_3BIT,
+  channels: [0, 1, 2, 3],
+  weightBits: 3,
+  unq: WEIGHT_UNQ_8,
+  endpointRange: 192,
+  dualPlane: false,
+}
+const CLASS_RGBA_DUAL: BlockClass = {
+  cem: CEM_RGBA_DIRECT,
+  blockMode: BLOCK_MODE_4x4_DUAL,
+  channels: [0, 1, 2, 3],
+  weightBits: 2,
+  unq: WEIGHT_UNQ_4,
+  endpointRange: 48,
+  dualPlane: true,
 }
 
 // --- Scalar helpers ---------------------------------------------------------
@@ -218,39 +284,69 @@ function interp16(e0: number, e1: number, w: number): number {
   return ((64 - w) * e0 * 257 + w * e1 * 257 + 32) >> 6
 }
 
-// --- QUANT_192 endpoint range (trit ISE) ------------------------------------
+// --- Trit / quint endpoint ranges --------------------------------------------
 
-/** QUANT_192 ISE value (trit·64 + 6 bits) → unquantised byte (spec rule). */
-function unq192(value: number): number {
-  const trit = value >> 6
-  const bits = value & 63
-  const A = bits & 1 ? 0x1ff : 0
-  const f = (bits >> 5) & 1
-  // B = f e d c b 0 0 0 f
-  const B = (((bits >> 1) & 31) << 4) | f
-  const T = ((trit * 5 + B) ^ A) & 0x1ff
+/**
+ * Description of one integer-sequence-encoded endpoint range. An ISE value is
+ * `digit · 2^bits + plain bits`; `C` and `B` are the spec's unquantisation
+ * parameters (B takes the plain bits without bit 0).
+ */
+interface IseRange {
+  bits: number
+  /** Values per digit block: 5 trits or 3 quints. */
+  group: 5 | 3
+  C: number
+  B: (n: number) => number
+  /** Range size. */
+  levels: number
+}
+
+const ISE_192: IseRange = { bits: 6, group: 5, C: 5, B: n => (n << 4) | (n >> 4), levels: 192 }
+const ISE_160: IseRange = { bits: 5, group: 3, C: 6, B: n => (n << 5) | (n >> 3), levels: 160 }
+const ISE_48: IseRange = { bits: 4, group: 5, C: 22, B: n => (n << 6) | n, levels: 48 }
+
+/** ISE value → unquantised byte (spec rule for trit / quint ranges). */
+function unqIse(range: IseRange, value: number): number {
+  const digit = value >> range.bits
+  const plain = value & ((1 << range.bits) - 1)
+  const A = plain & 1 ? 0x1ff : 0
+  const T = ((digit * range.C + range.B(plain >> 1)) ^ A) & 0x1ff
   return ((A & 0x80) | (T >> 2)) & 0xff
 }
+const unq192 = (value: number): number => unqIse(ISE_192, value)
+const unq160 = (value: number): number => unqIse(ISE_160, value)
+const unq48 = (value: number): number => unqIse(ISE_48, value)
 
-/** unquantised byte → ISE value, −1 for the 64 unrepresentable bytes. */
-const Q192_VALUE_OF: Int16Array = (() => {
+/** Unquantised byte → ISE value, −1 for unrepresentable bytes. */
+function inverseTable(range: IseRange): Int16Array {
   const t = new Int16Array(256).fill(-1)
-  for (let v = 0; v < 192; v++) t[unq192(v)] = v
+  for (let v = 0; v < range.levels; v++) t[unqIse(range, v)] = v
   return t
-})()
-
-/** Nearest representable QUANT_192 byte to x (ties go down). */
-function nearest192(x: number): number {
-  const v = clamp(Math.round(x), 0, 255)
-  if (Q192_VALUE_OF[v]! >= 0) return v
-  const lo = v - 1
-  const hi = v + 1
-  const loOk = lo >= 0 && Q192_VALUE_OF[lo]! >= 0
-  const hiOk = hi <= 255 && Q192_VALUE_OF[hi]! >= 0
-  if (loOk && hiOk) return x - lo <= hi - x ? lo : hi
-  if (loOk) return x - lo <= 2 ? lo : v + 2
-  return hiOk ? hi : v - 2
 }
+
+const ISE: Record<Exclude<EndpointRange, 256>, { range: IseRange; valueOf: Int16Array }> = {
+  192: { range: ISE_192, valueOf: inverseTable(ISE_192) },
+  160: { range: ISE_160, valueOf: inverseTable(ISE_160) },
+  48: { range: ISE_48, valueOf: inverseTable(ISE_48) },
+}
+
+/** Nearest representable byte to x in an endpoint range (ties go down). */
+function nearestLevel(endpointRange: EndpointRange, x: number): number {
+  const v = clamp(Math.round(x), 0, 255)
+  if (endpointRange === 256) return v
+  const { valueOf } = ISE[endpointRange]
+  // Gaps between levels are at most 6 wide, and 0 and 255 are always levels.
+  for (let d = 0; ; d++) {
+    const lo = v - d
+    const hi = v + d
+    const loOk = lo >= 0 && valueOf[lo]! >= 0
+    const hiOk = hi <= 255 && valueOf[hi]! >= 0
+    if (loOk && hiOk) return x - lo <= hi - x ? lo : hi
+    if (loOk) return lo
+    if (hiOk) return hi
+  }
+}
+const nearest192 = (x: number): number => nearestLevel(192, x)
 
 /** Spec trit-block decode: 8-bit T → five trits. */
 function decodeTrits(T: number): [number, number, number, number, number] {
@@ -303,6 +399,33 @@ function encodeTrits(t0: number, t1: number, t2: number, t3: number, t4: number)
   return (t4 << 7) | (t3 << 5) | C
 }
 
+/** Spec quint-block decode: 7-bit Q → three quints. */
+function decodeQuints(Q: number): [number, number, number] {
+  const bit = (x: number, i: number): number => (x >> i) & 1
+  if (((Q >> 1) & 3) === 3 && ((Q >> 5) & 3) === 0) {
+    const n0 = ~bit(Q, 0) & 1
+    return [4, 4, (bit(Q, 0) << 2) | ((bit(Q, 4) & n0) << 1) | (bit(Q, 3) & n0)]
+  }
+  let C: number
+  let q2: number
+  if (((Q >> 1) & 3) === 3) {
+    q2 = 4
+    C = (((Q >> 3) & 3) << 3) | ((~(Q >> 5) & 3) << 1) | bit(Q, 0)
+  } else {
+    q2 = (Q >> 5) & 3
+    C = Q & 31
+  }
+  return (C & 7) === 5 ? [(C >> 3) & 3, 4, q2] : [C & 7, (C >> 3) & 3, q2]
+}
+
+/** Three quints → 7-bit Q: the inverse of `decodeQuints`. */
+function encodeQuints(q0: number, q1: number, q2: number): number {
+  if (q0 === 4 && q1 === 4) return q2 === 4 ? 0b0000111 : 0b0000110 | (q2 << 3)
+  const C = q1 === 4 ? (q0 << 3) | 0b101 : (q1 << 3) | q0
+  if (q2 === 4) return (C & 1) | 0b110 | (C & 0b11000) | ((~C & 0b110) << 4)
+  return (q2 << 5) | C
+}
+
 // Bit positions of each trit-field slice inside a 5-value group: after
 // value i come T bits [start, start + count).
 const TRIT_SLICES: readonly (readonly [number, number])[] = [
@@ -311,6 +434,12 @@ const TRIT_SLICES: readonly (readonly [number, number])[] = [
   [4, 1],
   [5, 2],
   [7, 1],
+]
+/** Same for the quint field of a 3-value group. */
+const QUINT_SLICES: readonly (readonly [number, number])[] = [
+  [0, 3],
+  [3, 2],
+  [5, 2],
 ]
 
 // --- 128-bit positioned bit writer / reader ---------------------------------
@@ -490,39 +619,35 @@ function refitEndpoints(
 
 // --- Encode -----------------------------------------------------------------
 
-/** Quantise an endpoint to the class's range (identity for QUANT_256). */
-function quantEndpoint(cls: BlockClass, e: readonly number[]): number[] {
-  return cls.endpointRange === 192 ? e.map(nearest192) : e.map(v => clamp(Math.round(v), 0, 255))
+/** One weight plane's fit: endpoints for its channels, and its weights. */
+interface PlaneFit {
+  e0: number[]
+  e1: number[]
+  indices: Uint8Array
+  err: number
 }
 
 /**
- * Steps 2–4 for one class: farthest-pair seed, nearest-palette indices,
- * one least-squares refit accepted only if the error drops. Endpoints are
- * quantised to the class's range before every error evaluation.
+ * Steps 2–4 for one plane (a set of channels sharing weights): farthest-pair
+ * seed, nearest-palette indices, one least-squares refit accepted only if the
+ * error drops. Endpoints are quantised to the class's range before every
+ * error evaluation.
  */
-function fitClass(
-  cls: BlockClass,
-  pixels8: Uint8Array,
-): { e0: number[]; e1: number[]; indices: Uint8Array; err: number } {
-  const C = cls.channels.length
+function fitPlane(cls: BlockClass, channels: readonly number[], pixels8: Uint8Array): PlaneFit {
+  const C = channels.length
+  const quant = (e: readonly number[]): number[] => e.map(v => nearestLevel(cls.endpointRange, v))
   const vals = new Float64Array(16 * C)
   for (let k = 0; k < 16; k++) {
-    for (let c = 0; c < C; c++) vals[k * C + c] = pixels8[k * 4 + cls.channels[c]!]!
+    for (let c = 0; c < C; c++) vals[k * C + c] = pixels8[k * 4 + channels[c]!]!
   }
   const fp = farthestPair(vals, C)
-  let e0 = quantEndpoint(
-    cls,
-    Array.from({ length: C }, (_, c) => vals[fp.i0 * C + c]!),
-  )
-  let e1 = quantEndpoint(
-    cls,
-    Array.from({ length: C }, (_, c) => vals[fp.i1 * C + c]!),
-  )
+  let e0 = quant(Array.from({ length: C }, (_, c) => vals[fp.i0 * C + c]!))
+  let e1 = quant(Array.from({ length: C }, (_, c) => vals[fp.i1 * C + c]!))
   let { indices, err } = totalSqError(vals, C, e0, e1, cls.unq)
   const refit = refitEndpoints(vals, C, indices, cls.unq)
   if (refit) {
-    const r0 = quantEndpoint(cls, refit.e0)
-    const r1 = quantEndpoint(cls, refit.e1)
+    const r0 = quant(refit.e0)
+    const r1 = quant(refit.e1)
     const second = totalSqError(vals, C, r0, r1, cls.unq)
     if (second.err < err) {
       e0 = r0
@@ -534,6 +659,45 @@ function fitClass(
   return { e0, e1, indices, err }
 }
 
+/** A fitted block of one class, ready to order and pack. */
+interface BlockFit {
+  cls: BlockClass
+  /** Per stored channel (parallel to `cls.channels`). */
+  e0: number[]
+  e1: number[]
+  /** First-plane weights, and the second plane's for dual-plane classes. */
+  indices: Uint8Array
+  indices2: Uint8Array | null
+  /** Channel on the second plane (dual plane only). */
+  split: number
+  err: number
+}
+
+/** Fit one class; dual-plane classes try every channel on the second plane. */
+function fitClass(cls: BlockClass, pixels8: Uint8Array): BlockFit {
+  if (!cls.dualPlane) return { cls, ...fitPlane(cls, cls.channels, pixels8), indices2: null, split: -1 }
+  let best: BlockFit | null = null
+  for (const split of cls.channels) {
+    const rest = cls.channels.filter(c => c !== split)
+    const p1 = fitPlane(cls, rest, pixels8)
+    const p2 = fitPlane(cls, [split], pixels8)
+    const err = p1.err + p2.err
+    if (best && best.err <= err) continue
+    const merge = (a: readonly number[], b: readonly number[]): number[] =>
+      cls.channels.map(c => (c === split ? b[0]! : a[rest.indexOf(c)]!))
+    best = {
+      cls,
+      e0: merge(p1.e0, p2.e0),
+      e1: merge(p1.e1, p2.e1),
+      indices: p1.indices,
+      indices2: p2.indices,
+      split,
+      err,
+    }
+  }
+  return best!
+}
+
 /**
  * Encode 16 RGBA pixels (64 floats in [0, 1]) as a single ASTC 4×4 LDR
  * block using the narrow subset described at the top of this file. The
@@ -541,15 +705,17 @@ function fitClass(
  * grayscale + opaque → luminance, opaque → RGB, otherwise RGBA.
  *
  * Algorithm per class:
- *   1. Quantise input to 8-bit; classify (opaque colour tries both CEM 8
- *      bit budgets and keeps the lower-error one).
+ *   1. Quantise input to 8-bit; classify (colour and translucent blocks try
+ *      each of their class's bit budgets and keep the lowest-error one;
+ *      dual-plane budgets fit each plane separately).
  *   2. Farthest-pair over the class's channels → initial (e0, e1),
  *      quantised to the class's endpoint range.
  *   3. Assign per-texel indices by nearest palette entry.
  *   4. One LSQ refit pass; accept only if total error strictly decreases.
  *   5. CEM 8/12: flip endpoints (and reflect weights) if
  *      sum(e0.rgb) > sum(e1.rgb) so the decoder skips blue contraction.
- *   6. Pack block mode, CEM, endpoints, weights into 128 bits.
+ *   6. Pack block mode, CEM, endpoints, plane selector, weights into 128
+ *      bits.
  */
 export function encodeASTC4x4Block(pixels: ASTC4x4Pixels): ASTC4x4Block {
   if (pixels.length !== 64) {
@@ -567,48 +733,46 @@ export function encodeASTC4x4Block(pixels: ASTC4x4Pixels): ASTC4x4Block {
     if (pixels8[k * 4 + 1] !== r || pixels8[k * 4 + 2] !== r) gray = false
     if (pixels8[k * 4 + 3] !== 255) opaque = false
   }
-  // Opaque colour has two bit budgets for CEM 8 — encode both, keep the
-  // lower error (ties keep exact 8-bit endpoints).
-  const classes = opaque ? (gray ? [CLASS_LUM] : [CLASS_RGB, CLASS_RGB_Q192]) : [CLASS_RGBA]
-  let best: { cls: BlockClass; e0: number[]; e1: number[]; indices: Uint8Array; err: number } | null = null
+  // Ties keep the earlier class (exact 8-bit endpoints first).
+  const classes = opaque
+    ? gray
+      ? [CLASS_LUM]
+      : [CLASS_RGB, CLASS_RGB_Q192, CLASS_RGB_DUAL]
+    : [CLASS_RGBA, CLASS_RGBA_Q192, CLASS_RGBA_DUAL]
+  let best: BlockFit | null = null
   for (const cls of classes) {
     const fit = fitClass(cls, pixels8)
-    if (!best || fit.err < best.err) best = { cls, ...fit }
+    if (!best || fit.err < best.err) best = fit
   }
-  const { cls } = best!
-  let { e0, e1, indices } = best!
-  const C = cls.channels.length
+  const fit = best!
 
   // Step 5: endpoint ordering. For CEM 8/12 this dodges the decoder's
   // blue-contraction branch (RGB sums); for CEM 0 it is purely a
   // normalisation (L0 ≤ L1, matching the GPU encoder's min/max seed).
   // Strict '>' so a tie (s0 == s1) doesn't cause a gratuitous swap.
-  {
-    const nSum = Math.min(C, 3)
-    let s0 = 0
-    let s1 = 0
-    for (let c = 0; c < nSum; c++) {
-      s0 += e0[c]!
-      s1 += e1[c]!
-    }
-    if (s0 > s1) {
-      const tmp = e0
-      e0 = e1
-      e1 = tmp
-      const wmax = cls.unq.length - 1
-      const inv = new Uint8Array(16)
-      // Reflect weights: w' = wmax − w. The decoded palette is mirrored,
-      // so the reconstructed colour is unchanged.
-      for (let k = 0; k < 16; k++) inv[k] = wmax - indices[k]!
-      indices = inv
-    }
+  const nSum = Math.min(fit.cls.channels.length, 3)
+  let s0 = 0
+  let s1 = 0
+  for (let c = 0; c < nSum; c++) {
+    s0 += fit.e0[c]!
+    s1 += fit.e1[c]!
+  }
+  if (s0 > s1) {
+    const tmp = fit.e0
+    fit.e0 = fit.e1
+    fit.e1 = tmp
+    // Reflect weights: w' = wmax − w. The decoded palette is mirrored,
+    // so the reconstructed colour is unchanged.
+    const wmax = fit.cls.unq.length - 1
+    fit.indices = fit.indices.map(w => wmax - w)
+    fit.indices2 = fit.indices2 && fit.indices2.map(w => wmax - w)
   }
 
   // Step 6.
-  return packBlock(cls, e0, e1, indices)
+  return packBlock(fit)
 }
 
-function packBlock(cls: BlockClass, e0: readonly number[], e1: readonly number[], indices: Uint8Array): ASTC4x4Block {
+function packBlock({ cls, e0, e1, indices, indices2, split }: BlockFit): ASTC4x4Block {
   const bw = new BitWriter128()
 
   // Config header.
@@ -620,40 +784,50 @@ function packBlock(cls: BlockClass, e0: readonly number[], e1: readonly number[]
   // decoder's (v0, v1) = channel 0 lo/hi, (v2, v3) = channel 1…
   const values: number[] = []
   for (let c = 0; c < e0.length; c++) values.push(e0[c]!, e1[c]!)
-  if (cls.endpointRange === 192) {
-    // Trit ISE: groups of five, each value's 6 bits followed by its slice of
-    // the group's trit field.
+  if (cls.endpointRange === 256) {
+    values.forEach((v, i) => bw.write(17 + i * 8, 8, v))
+  } else {
+    // ISE: groups of five (trits) or three (quints), each value's plain bits
+    // followed by its slice of the group's digit field.
+    const { range, valueOf } = ISE[cls.endpointRange]
+    const slices = range.group === 5 ? TRIT_SLICES : QUINT_SLICES
     let pos = 17
-    for (let g = 0; g < values.length; g += 5) {
-      const grp = values.slice(g, g + 5).map(v => {
-        const q = Q192_VALUE_OF[v]!
-        if (q < 0) throw new Error(`packBlock: ${v} is not a QUANT_192 level`)
+    for (let g = 0; g < values.length; g += range.group) {
+      const grp = values.slice(g, g + range.group).map(v => {
+        const q = valueOf[v]!
+        if (q < 0) throw new Error(`packBlock: ${v} is not a QUANT_${cls.endpointRange} level`)
         return q
       })
-      const t = [0, 0, 0, 0, 0]
-      grp.forEach((q, i) => (t[i] = q >> 6))
-      const T = encodeTrits(t[0]!, t[1]!, t[2]!, t[3]!, t[4]!)
+      const d = [0, 0, 0, 0, 0]
+      grp.forEach((q, i) => (d[i] = q >> range.bits))
+      const T = range.group === 5 ? encodeTrits(d[0]!, d[1]!, d[2]!, d[3]!, d[4]!) : encodeQuints(d[0]!, d[1]!, d[2]!)
       grp.forEach((q, i) => {
-        bw.write(pos, 6, q & 63)
-        pos += 6
-        const [start, count] = TRIT_SLICES[i]!
+        bw.write(pos, range.bits, q & ((1 << range.bits) - 1))
+        pos += range.bits
+        const [start, count] = slices[i]!
         bw.write(pos, count, (T >> start) & ((1 << count) - 1))
         pos += count
       })
     }
-  } else {
-    values.forEach((v, i) => bw.write(17 + i * 8, 8, v))
   }
 
-  // Weights: bit j (LSB = 0) of weight k at block bit (127 − nBits·k − j).
-  // One 1-bit write per weight bit keeps the mapping obvious at the cost
-  // of a few dozen calls — unmeasurable versus the encode cost.
+  // Dual plane: the second plane's channel, directly below the weights.
+  if (indices2) bw.write(62, 2, split)
+
+  // Weights: bit j (LSB = 0) of stream entry k at block bit
+  // (127 − nBits·k − j); dual plane alternates first / second plane. One
+  // 1-bit write per weight bit keeps the mapping obvious at the cost of a few
+  // dozen calls — unmeasurable versus the encode cost.
+  const stream: number[] = []
   for (let k = 0; k < 16; k++) {
-    const w = indices[k]!
+    stream.push(indices[k]!)
+    if (indices2) stream.push(indices2[k]!)
+  }
+  stream.forEach((w, k) => {
     for (let j = 0; j < cls.weightBits; j++) {
       bw.write(127 - cls.weightBits * k - j, 1, (w >> j) & 1)
     }
-  }
+  })
 
   return bw.toBytes()
 }
@@ -661,24 +835,23 @@ function packBlock(cls: BlockClass, e0: readonly number[], e1: readonly number[]
 // --- Decode -----------------------------------------------------------------
 
 /** The (block mode, CEM) pairs we accept, keyed `mode:cem`. */
-const CLASS_BY_MODE_CEM: Record<string, BlockClass> = {
-  [`${BLOCK_MODE_4x4_2BIT}:${CEM_RGBA_DIRECT}`]: CLASS_RGBA,
-  [`${BLOCK_MODE_4x4_3BIT}:${CEM_RGB_DIRECT}`]: CLASS_RGB,
-  [`${BLOCK_MODE_4x4_4BIT}:${CEM_RGB_DIRECT}`]: CLASS_RGB_Q192,
-  [`${BLOCK_MODE_4x4_5BIT}:${CEM_LUM_DIRECT}`]: CLASS_LUM,
-}
-const SUPPORTED_MODES = new Set([BLOCK_MODE_4x4_2BIT, BLOCK_MODE_4x4_3BIT, BLOCK_MODE_4x4_4BIT, BLOCK_MODE_4x4_5BIT])
+const CLASS_BY_MODE_CEM: Record<string, BlockClass> = Object.fromEntries(
+  [CLASS_LUM, CLASS_RGB, CLASS_RGB_Q192, CLASS_RGB_DUAL, CLASS_RGBA, CLASS_RGBA_Q192, CLASS_RGBA_DUAL].map(cls => [
+    `${cls.blockMode}:${cls.cem}`,
+    cls,
+  ]),
+)
+const SUPPORTED_MODES = new Set(Object.values(CLASS_BY_MODE_CEM).map(cls => cls.blockMode))
 
 /**
  * Decode an ASTC 4×4 block produced by this encoder (or by any other
- * encoder that respects our narrow subset: block modes 0x042/0x053/0x242/
- * 0x253, single partition, CEM 0/8/12 — QUANT_192 endpoints with 0x242,
- * 8-bit endpoints otherwise). Handles the
- * blue-contraction branch even though our encoder doesn't produce it, so
- * externally-supplied blocks round-trip predictably.
+ * encoder that respects our narrow subset: the seven block mode + CEM pairs
+ * described in the header, single partition). Handles the blue-contraction
+ * branch even though our encoder doesn't produce it, so externally-supplied
+ * blocks round-trip predictably.
  *
- * The CEM is validated against the block mode's expected pairing (we only
- * ever emit the four fixed combinations above).
+ * The CEM is validated against the block mode: the pair determines the
+ * endpoint range.
  *
  * Output: 16 RGBA pixels as 64 floats in [0, 1].
  */
@@ -705,24 +878,26 @@ export function decodeASTC4x4Block(block: ASTC4x4Block): Float32Array {
   // Endpoint values, unquantised.
   const nVals = cls.channels.length * 2
   const v: number[] = []
-  if (cls.endpointRange === 192) {
+  if (cls.endpointRange === 256) {
+    for (let i = 0; i < nVals; i++) v.push(br.read(17 + i * 8, 8))
+  } else {
+    const { range } = ISE[cls.endpointRange]
+    const slices = range.group === 5 ? TRIT_SLICES : QUINT_SLICES
     let pos = 17
-    for (let g = 0; g < nVals; g += 5) {
-      const n = Math.min(5, nVals - g)
+    for (let g = 0; g < nVals; g += range.group) {
+      const n = Math.min(range.group, nVals - g)
       const bits: number[] = []
       let T = 0
       for (let i = 0; i < n; i++) {
-        bits.push(br.read(pos, 6))
-        pos += 6
-        const [start, count] = TRIT_SLICES[i]!
+        bits.push(br.read(pos, range.bits))
+        pos += range.bits
+        const [start, count] = slices[i]!
         T |= br.read(pos, count) << start
         pos += count
       }
-      const t = decodeTrits(T)
-      for (let i = 0; i < n; i++) v.push(unq192((t[i]! << 6) | bits[i]!))
+      const d: number[] = range.group === 5 ? decodeTrits(T) : decodeQuints(T)
+      for (let i = 0; i < n; i++) v.push(unqIse(range, (d[i]! << range.bits) | bits[i]!))
     }
-  } else {
-    for (let i = 0; i < nVals; i++) v.push(br.read(17 + i * 8, 8))
   }
 
   // Reconstruct RGBA endpoints per CEM.
@@ -745,22 +920,23 @@ export function decodeASTC4x4Block(block: ASTC4x4Block): Float32Array {
     }
   }
 
-  // Weights from the top of the block.
-  const weights = new Uint8Array(16)
-  for (let k = 0; k < 16; k++) {
+  // Weights from the top of the block (two interleaved planes for 0x442).
+  const planes = cls.dualPlane ? 2 : 1
+  const split = cls.dualPlane ? br.read(62, 2) : -1
+  const readWeight = (k: number): number => {
     let w = 0
     for (let j = 0; j < cls.weightBits; j++) {
       w |= br.read(127 - cls.weightBits * k - j, 1) << j
     }
-    weights[k] = w
+    return cls.unq[w]!
   }
 
   const out = new Float32Array(64)
   for (let k = 0; k < 16; k++) {
-    const u = cls.unq[weights[k]!]!
-    const base = k * 4
+    const u1 = readWeight(k * planes)
+    const u2 = cls.dualPlane ? readWeight(k * planes + 1) : u1
     for (let c = 0; c < 4; c++) {
-      out[base + c] = interp16(e0[c]!, e1[c]!, u) / 65535
+      out[k * 4 + c] = interp16(e0[c]!, e1[c]!, c === split ? u2 : u1) / 65535
     }
   }
   return out
@@ -776,6 +952,7 @@ export const _internal = {
   BLOCK_MODE_4x4_3BIT,
   BLOCK_MODE_4x4_4BIT,
   BLOCK_MODE_4x4_5BIT,
+  BLOCK_MODE_4x4_DUAL,
   CEM_LUM_DIRECT,
   CEM_RGB_DIRECT,
   CEM_RGBA_DIRECT,
@@ -784,9 +961,14 @@ export const _internal = {
   WEIGHT_UNQ_16,
   WEIGHT_UNQ_32,
   unq192,
+  unq160,
+  unq48,
   nearest192,
+  nearestLevel,
   encodeTrits,
   decodeTrits,
+  encodeQuints,
+  decodeQuints,
   BitWriter128,
   BitReader128,
   buildPalette,

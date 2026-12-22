@@ -68,11 +68,13 @@ describe('opaque-source kernels', () => {
     expect(src).toContain('@binding(3) var smp: sampler;')
     expect(src).toContain('textureGather(2, src_tex')
     expect(src).not.toContain('textureGather(3, src_tex')
-    // CEM 0 and CEM 8 block modes only — no CEM 12 (0x042) layout.
+    // CEM 0 and CEM 8 layouts only (block mode | CEM << 13) — no CEM 12.
     expect(src).toContain('0x253u')
-    expect(src).toContain('0x242u')
-    expect(src).toContain('0x053u')
-    expect(src).not.toContain('0x042u')
+    expect(src).toContain('0x10242u')
+    expect(src).toContain('0x10053u')
+    expect(src).toContain('0x10442u')
+    expect(src).not.toContain('0x18053u')
+    expect(src).not.toContain('0x18442u')
   })
 
   it('the other encoders have none (the promise is ignored there)', () => {
@@ -232,11 +234,17 @@ describe('ASTC4x4Encoder', () => {
     expect(src).toContain('@compute')
     expect(src).toContain('@workgroup_size')
     // Sanity: the shader exposes the ASTC-specific helpers by name.
-    expect(src).toContain('principal_axis4')
-    expect(src).toContain('proj_fit')
-    // All three block classes are packed by the shader.
-    expect(src).toContain('0x253u')
-    expect(src).toContain('0x053u')
-    expect(src).toContain('0x042u')
+    expect(src).toContain('fn quant(')
+    expect(src).toContain('fn quint_enc(')
+    // Every layout is packed by the shader (block mode | CEM << 13).
+    for (const head of ['0x253u', '0x10242u', '0x10053u', '0x10442u', '0x18053u', '0x18442u'])
+      expect(src).toContain(head)
+  })
+
+  it('keeps the f16 and f32 modules textually in step', () => {
+    const view: AnyProto = Object.create(ASTC4x4Encoder.prototype)
+    // Same text apart from the header comment and the `h` aliases.
+    const body = (src: string): string => src.slice(src.indexOf('struct Params'))
+    expect(body(view.wgslSourceFastF16())).toBe(body(view.wgslSource()))
   })
 })
