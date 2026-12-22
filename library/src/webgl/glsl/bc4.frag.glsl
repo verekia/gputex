@@ -1,21 +1,11 @@
 #version 300 es
 // BC4 (RGTC1) fragment-shader encoder — WebGL2 port of bc4.wgsl.
 //
-// One fragment per 4×4 block → 8-byte BC4 block as 2 × u32 in outColor.rg
-// (outColor.ba unused), from the source's R channel. Same algorithm and
-// arithmetic order as bc4.wgsl — the single-channel half of bc5.frag.glsl
-// (see bc5_fast_f16.wgsl for the full notes and measurements):
-//   • texels held as quad-major vec4s in textureGather order
-//     (x=(0,1) y=(1,1) z=(1,0) w=(0,0) within each 2×2 quad);
-//   • seed endpoints at the extremes (spans ≤ 7: a 7-wide window,
-//     lossless); pass-1 levels come from the seed range inset by ~5.5/256
-//     of the span, accumulating the moments ΣL, ΣL², Σd, ΣL·d;
-//   • one least-squares line through the pass-1 levels (den = 0 keeps the
-//     seed);
-//   • pass 2 derives the shipped levels against the refit endpoints,
-//     packed as float fields Σ L·8^k, then one SWAR level → BC4 index map;
-//   • offset round: both endpoints shift by the rounded mean residual.
-// Always emits 6-interpolation mode (red0 > red1).
+// One fragment per 4×4 block → 8-byte BC4 block as 2 × u32 in outColor.rg. Statement-for-statement
+// port: the only differences are the texel fetches (no gather; uFlipY
+// mirrors the rows) and the float → uint conversions (texel · 255 can land
+// just below its integer, hence the + 0.5). The algorithm and the
+// measurements are documented in bc5_fast_f16.wgsl.
 
 precision highp float;
 precision highp int;
@@ -26,99 +16,87 @@ uniform int uFlipY;
 
 layout(location = 0) out uvec4 outColor;
 
+// Horizontal sum of one quad, and maximum of a block given as four quads.
+float hsum(vec4 v) { return (v.x + v.y) + (v.z + v.w); }
+float bmax(vec4 a, vec4 b, vec4 c, vec4 d) {
+  vec4 m = max(max(a, b), max(c, d));
+  return max(max(m.x, m.y), max(m.z, m.w));
+}
+
 // 8 packed 3-bit levels → BC4 indices (0→0, 7→1, L→L+1 otherwise).
-uint lvlToIdx(uint x) {
+uint lvl_to_idx(uint x) {
   uint y = ((x & 0x6DB6DBu) + 0x249249u) ^ (x & 0x924924u);
   return y ^ (~((y >> 1u) | (y >> 2u)) & 0x249249u);
 }
 
-// Per-quad pixel weights 8^k (gather order x,y,z,w = (0,1),(1,1),(1,0),(0,0)).
-const vec4 W0 = vec4(4096.0, 32768.0, 8.0, 1.0);
-const vec4 W1 = vec4(262144.0, 2097152.0, 512.0, 64.0);
+// One quad's levels as two half-rows of 3-bit fields: x = texels (0,0)
+// (1,0), y = (0,1) (1,1).
+vec2 half_rows(vec4 l) { return vec2(l.w + l.z * 8.0, l.x + l.y * 8.0); }
 
-float fetchR(ivec2 p, ivec2 maxXY) {
-  ivec2 c = clamp(p, ivec2(0), maxXY);
+// One BC4 block from 16 values in [0, 255], given as four quads.
+uvec2 encode_channel(vec4 v0, vec4 v1, vec4 v2, vec4 v3) {
+  float hi = max(bmax(v0, v1, v2, v3), 7.0);
+  vec4 d0 = hi - v0; vec4 d1 = hi - v1; vec4 d2 = hi - v2; vec4 d3 = hi - v3;
+  float r = bmax(d0, d1, d2, d3);
+  float m = (hsum(d0 + d1) + hsum(d2 + d3)) * (1.0 / 16.0);
+  float top = hi;
+
+  // Seed levels, and the least-squares line d ≈ e0 + s·L through them. Its
+  // end points, rounded: q0 = hi − red0, q1 = hi − red1. (All texels on one
+  // level, a flat block: s = 0, both ends at the mean.)
+  float k0 = 7.3125 / max(r, 7.3125);
+  float o0 = (r < 7.5 ? 0.5 : 0.34375);
+  vec4 a0 = floor(d0 * k0 + o0); vec4 a1 = floor(d1 * k0 + o0);
+  vec4 a2 = floor(d2 * k0 + o0); vec4 a3 = floor(d3 * k0 + o0);
+  float sL = hsum(a0 + a1 + a2 + a3);
+  float sLL = hsum(a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3);
+  vec4 ld = a0 * d0 + a1 * d1 + a2 * d2 + a3 * d3;
+  float s = ((ld.x + ld.y) + (ld.z + ld.w) - sL * m) / max(sLL - sL * sL * (1.0 / 16.0), 0.5);
+  float e0 = m - s * sL * (1.0 / 16.0);
+  float q0 = max(floor(e0 + 0.5), top - 255.0);
+  float q1 = min(floor(e0 + s * 7.0 + 0.5), top);
+
+  // Nearest levels on that line.
+  float k = 1.0 / max(q1 - q0, 1.0);
+  float o = -q0 * k;
+  vec4 l0 = floor(clamp(d0 * k + o, 0.0, 1.0) * 7.0 + 0.5);
+  vec4 l1 = floor(clamp(d1 * k + o, 0.0, 1.0) * 7.0 + 0.5);
+  vec4 l2 = floor(clamp(d2 * k + o, 0.0, 1.0) * 7.0 + 0.5);
+  vec4 l3 = floor(clamp(d3 * k + o, 0.0, 1.0) * 7.0 + 0.5);
+
+  // Both ends move by the block's rounded mean error, ΣL / 7 / 16 along.
+  float x = floor(m - q0 - (q1 - q0) * hsum(l0 + l1 + l2 + l3) * (1.0 / 112.0) + 0.5);
+  float y = clamp(x, top - 255.0 - q0, top - q1);
+  q0 = q0 + y;
+  q1 = q1 + y;
+
+  // Packed as 3-bit fields in float (12 bits per half row).
+  uvec4 w = uvec4(vec4(half_rows(l0), half_rows(l2)) + vec4(half_rows(l1), half_rows(l3)) * 64.0);
+  uint ia = lvl_to_idx(w.x | (w.y << 12u));
+  uint ib = lvl_to_idx(w.z | (w.w << 12u));
+  uvec2 e = uvec2(vec2(top - q0, top - q1) + 0.5);
+  return uvec2(e.x | (e.y << 8u) | (ia << 16u), (ia >> 16u) | (ib << 8u));
+}
+
+// Texel of the block's 4×4 tile, clamped to the source.
+float texel(ivec2 p) {
+  ivec2 c = min(p, uSrcSize - ivec2(1));
   int sy = (uFlipY != 0) ? (uSrcSize.y - 1 - c.y) : c.y;
   return texelFetch(uSrc, ivec2(c.x, sy), 0).r;
 }
 
+// One 2×2 quad in textureGather order (x=(0,1) y=(1,1) z=(1,0) w=(0,0)).
+vec4 load_quad(ivec2 p) {
+  return vec4(texel(p + ivec2(0, 1)), texel(p + ivec2(1, 1)), texel(p + ivec2(1, 0)), texel(p)) * 255.0;
+}
+
 void main() {
   ivec2 base = ivec2(gl_FragCoord.xy) * 4;
-  ivec2 maxXY = uSrcSize - ivec2(1);
-
-  vec4 v[4];
-  for (int q = 0; q < 4; q++) {
-    ivec2 qo = base + ivec2((q & 1) * 2, (q >> 1) * 2);
-    v[q] = vec4(
-      fetchR(qo + ivec2(0, 1), maxXY),
-      fetchR(qo + ivec2(1, 1), maxXY),
-      fetchR(qo + ivec2(1, 0), maxXY),
-      fetchR(qo, maxXY)
-    ) * 255.0;
-  }
-  vec4 mn = min(min(v[0], v[1]), min(v[2], v[3]));
-  vec4 mxv = max(max(v[0], v[1]), max(v[2], v[3]));
-  float vmin = min(min(mn.x, mn.y), min(mn.z, mn.w));
-  float vmax = max(max(mxv.x, mxv.y), max(mxv.z, mxv.w));
-
-  // Seed endpoints at the extremes (round-to-nearest); spans ≤ 7 (incl.
-  // flat blocks) seed a 7-wide window instead — lossless.
-  float vhi = clamp(floor(vmax + 0.5), 0.0, 255.0);
-  float vlo = clamp(floor(vmin + 0.5), 0.0, 255.0);
-  bool small = vhi - vlo <= 7.0;
-  float r1f = small ? min(vlo, 248.0) : vlo;
-  float r0f = small ? r1f + 7.0 : vhi;
-  // Pass-1 levels from the seed range inset by ~5.5/256 of the span.
-  float scale = 7.3125 / (r1f - r0f);
-
-  // Pass 1 — moments only.
-  float sL = 0.0;
-  float sLL = 0.0;
-  float sd = 0.0;
-  float sLd = 0.0;
-  for (int q = 0; q < 4; q++) {
-    vec4 d = v[q] - r0f;
-    vec4 L = floor(d * scale + 0.34375);
-    sL += dot(L, vec4(1.0));
-    sLL += dot(L, L);
-    sd += dot(d, vec4(1.0));
-    sLd += dot(L, d);
-  }
-
-  // Refit: least-squares line v ≈ r0 + α + β·L through the pass-1 levels.
-  // Endpoints clamp to [0,255], NOT the block's value range.
-  float den = 16.0 * sLL - sL * sL;
-  float beta = (16.0 * sLd - sL * sd) / den;
-  float e0 = r0f + (sd - beta * sL) * (1.0 / 16.0);
-  float q0f = floor(clamp(e0, 0.0, 255.0) + 0.5);
-  float q1f = floor(clamp(e0 + 7.0 * beta, 0.0, 255.0) + 0.5);
-  bool acc = den > 0.0 && q0f > q1f;
-  float n0f = acc ? q0f : r0f;
-  float n1f = acc ? q1f : r1f;
-
-  // Pass 2 — levels against the refit endpoints, packed as Σ L·8^k
-  // (A = pixels 0..7, B = pixels 8..15), plus ΣL for the offset round.
-  float sc2 = 7.0 / (n1f - n0f);
-  vec2 pk = vec2(0.0);
-  float sL2 = 0.0;
-  for (int q = 0; q < 4; q++) {
-    vec4 L = clamp(floor((v[q] - n0f) * sc2 + 0.5), vec4(0.0), vec4(7.0));
-    vec4 w = (q & 1) == 1 ? W1 : W0;
-    bool hi = q >= 2;
-    float p = dot(L, w);
-    pk += vec2(hi ? 0.0 : p, hi ? p : 0.0);
-    sL2 += dot(L, vec4(1.0));
-  }
-
-  // Offset round: shift both endpoints by the rounded mean residual of the
-  // shipped levels.
-  float res = sd + 16.0 * (r0f - n0f) - (n1f - n0f) * sL2 * (1.0 / 7.0);
-  float sh = clamp(floor(res * (1.0 / 16.0) + 0.5), -n1f, 255.0 - n0f);
-  uint m0 = uint(n0f + sh);
-  uint m1 = uint(n1f + sh);
-  uint iA = lvlToIdx(uint(pk.x));
-  uint iB = lvlToIdx(uint(pk.y));
-
-  // BC4 block = 2 endpoint bytes + 48 index bits = 2 u32s.
-  outColor = uvec4(m0 | (m1 << 8u) | (iA << 16u), (iA >> 16u) | (iB << 8u), 0u, 0u);
+  uvec2 r = encode_channel(
+    load_quad(base),
+    load_quad(base + ivec2(2, 0)),
+    load_quad(base + ivec2(0, 2)),
+    load_quad(base + ivec2(2, 2))
+  );
+  outColor = uvec4(r, 0u, 0u);
 }

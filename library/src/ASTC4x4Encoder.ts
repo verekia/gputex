@@ -1,28 +1,27 @@
 // ASTC 4×4 LDR GPU encoder.
 //
 // Restricted ASTC subset:
-//   • Single partition, no dual-plane
+//   • Single partition, one or two weight planes
 //   • Per-block class by content: CEM 0 (luminance, 5-bit weights) for
-//     exactly-grayscale opaque blocks; CEM 8 (RGB) for opaque blocks, with
-//     4-bit weights + QUANT_192 endpoints on wide-span blocks and 3-bit
-//     weights + 8-bit endpoints on small-span ones; CEM 12 (RGBA, 2-bit
-//     weights, 8-bit endpoints) otherwise
-//   • 4×4 weight grid, plain-bit weights, trit-ISE QUANT_192 endpoints
+//     exactly-grayscale opaque blocks; CEM 8 (RGB) for opaque blocks and
+//     CEM 12 (RGBA) for the rest, each choosing between one colour line
+//     with fine weights and a dual-plane layout that gives one channel its
+//     own weights
+//   • 4×4 weight grid, plain-bit weights, trit / quint / plain endpoints
 // Produces fully valid ASTC 4×4 blocks any conforming decoder accepts;
 // much narrower than full ASTC. Target: mobile / iOS WebGPU where the
 // `texture-compression-astc` feature is available.
 //
 // Algorithm lives in `astc4x4_fast_f16.wgsl` (f32 fallback:
-// `astc4x4.wgsl`); the CPU reference encoder/decoder in `astc4x4_ref.ts`
-// covers the same block layouts and is the quality yardstick the GPU
-// suite gates against.
+// `astc4x4.wgsl`, the same text in f32); the CPU reference encoder/decoder
+// in `astc4x4_ref.ts` covers the same block layouts and is the quality
+// yardstick the GPU suite gates against.
 //
 // Sources promised opaque (`encodeToBytes(src, { opaque: true })`;
 // `compressTexture` makes the promise for image files that cannot carry
 // alpha) run `astc4x4_opaque_f16.wgsl` instead on f16 devices: the same
 // gray / opaque block classes with three-channel gathers and no
-// translucent path — same quality, less GPU time on every GPU measured
-// (the module's header has the numbers).
+// translucent layouts — same quality, less GPU work.
 
 import shaderSource from './astc4x4.wgsl'
 import shaderSourceF16 from './astc4x4_fast_f16.wgsl'

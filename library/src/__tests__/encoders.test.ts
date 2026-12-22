@@ -20,6 +20,10 @@ import { TextureFormat, WebGPUFeature } from '../TextureFormat.js'
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyProto = any
 
+// The f16 and f32 modules are one text apart from the header comment and the
+// `h` type aliases, which precede `struct Params`.
+const moduleBody = (src: string): string => src.slice(src.indexOf('struct Params'))
+
 describe('BC1Encoder metadata', () => {
   it('declares its required feature and formats', () => {
     expect(BC1Encoder.requiredFeature).toBe(WebGPUFeature.BC)
@@ -36,8 +40,22 @@ describe('BC1Encoder metadata', () => {
     expect(src).toContain('@compute')
     expect(src).toContain('@workgroup_size')
     // Sanity: the shader exposes the BC1-specific helpers by name.
-    expect(src).toContain('fn moments')
-    expect(src).toContain('fn principal_axis')
+    expect(src).toContain('fn trial')
+    expect(src).toContain('fn enc565')
+  })
+
+  it('keeps the f16 and f32 modules textually identical below the header', () => {
+    const view: AnyProto = Object.create(BC1Encoder.prototype)
+    expect(moduleBody(view.wgslSourceFastF16())).toBe(moduleBody(view.wgslSource()))
+  })
+
+  it('expands 565 codes in float exactly like the integer decoder', () => {
+    const view: AnyProto = Object.create(BC1Encoder.prototype)
+    expect(view.wgslSource()).toContain(
+      'floor(q * vec3<f32>(8.234375, 4.046875, 8.234375) + vec3<f32>(0.359375, 0.515625, 0.359375))',
+    )
+    for (let q = 0; q < 32; q++) expect(Math.floor(q * 8.234375 + 0.359375)).toBe((q * 527 + 23) >> 6)
+    for (let q = 0; q < 64; q++) expect(Math.floor(q * 4.046875 + 0.515625)).toBe((q * 259 + 33) >> 6)
   })
 })
 
@@ -68,11 +86,13 @@ describe('opaque-source kernels', () => {
     expect(src).toContain('@binding(3) var smp: sampler;')
     expect(src).toContain('textureGather(2, src_tex')
     expect(src).not.toContain('textureGather(3, src_tex')
-    // CEM 0 and CEM 8 block modes only — no CEM 12 (0x042) layout.
+    // CEM 0 and CEM 8 layouts only (block mode | CEM << 13) — no CEM 12.
     expect(src).toContain('0x253u')
-    expect(src).toContain('0x242u')
-    expect(src).toContain('0x053u')
-    expect(src).not.toContain('0x042u')
+    expect(src).toContain('0x10242u')
+    expect(src).toContain('0x10053u')
+    expect(src).toContain('0x10442u')
+    expect(src).not.toContain('0x18053u')
+    expect(src).not.toContain('0x18442u')
   })
 
   it('the other encoders have none (the promise is ignored there)', () => {
@@ -106,6 +126,18 @@ describe('BC4Encoder', () => {
       expect(src).toContain('let o = bi * 2u;')
     }
   })
+
+  it('shares its channel encoder with BC5, and one text between f16 and f32', () => {
+    const bc4: AnyProto = Object.create(BC4Encoder.prototype)
+    const bc5: AnyProto = Object.create(BC5Encoder.prototype)
+    expect(moduleBody(bc4.wgslSourceFastF16())).toBe(moduleBody(bc4.wgslSource()))
+    expect(moduleBody(bc5.wgslSourceFastF16())).toBe(moduleBody(bc5.wgslSource()))
+    // From the index remap up to the entry point: a BC4 block must stay
+    // byte-identical to the R half of a BC5 block.
+    const core = (src: string): string => src.slice(src.indexOf('fn lvl_to_idx'), src.indexOf('@compute'))
+    expect(core(bc4.wgslSource())).toContain('fn encode_channel')
+    expect(core(bc4.wgslSource())).toBe(core(bc5.wgslSource()))
+  })
 })
 
 describe('EACR11Encoder', () => {
@@ -122,21 +154,21 @@ describe('EACR11Encoder', () => {
 
   it('both WGSL modules carry the same candidate table as the CPU reference', () => {
     const view: AnyProto = Object.create(EACR11Encoder.prototype)
-    const want = _eacInternal.CANDIDATES.map(c => `0x${c.toString(16).padStart(3, '0')}u`)
+    const want = _eacInternal.CANDIDATES.map(c => `0x${c.toString(16).padStart(5, '0')}u`)
     for (const src of [view.wgslSource(), view.wgslSourceFastF16()] as string[]) {
       expect(src).toContain('@compute')
       const lut = src.slice(src.indexOf('const LUT = array<u32, 164>('))
-      expect(lut.slice(0, lut.indexOf(');')).match(/0x[0-9a-f]{3}u/g)).toEqual(want)
+      expect(lut.slice(0, lut.indexOf(');')).match(/0x[0-9a-f]{5}u/g)).toEqual(want)
     }
   })
 
-  it('the f16 module is the exact-value port (residual sums stay f32)', () => {
+  it('the f16 and f32 modules are one text, with the squares summed in f32', () => {
     const view: AnyProto = Object.create(EACR11Encoder.prototype)
-    const src: string = view.wgslSourceFastF16()
-    expect(src).toContain('EXACT-VALUE f16')
-    expect(src).toContain('var t: array<h4, 4>;')
-    expect(src).toContain('var ev = vec4<f32>(0.0);')
-    expect(src).toContain('var sv = vec4<f32>(0.0);')
+    const body = (src: string): string => src.slice(src.indexOf('struct Params'))
+    expect(view.wgslSource()).toContain('alias h = f32;')
+    expect(view.wgslSourceFastF16()).toContain('alias h = f16;')
+    expect(body(view.wgslSource())).toBe(body(view.wgslSourceFastF16()))
+    expect(view.wgslSourceFastF16()).toContain('let e0 = vec4<f32>(r0);')
   })
 })
 
@@ -182,9 +214,14 @@ describe('BC7Encoder', () => {
     expect(src).toContain('@compute')
     expect(src).toContain('@workgroup_size')
     // Sanity: the shader exposes the BC7-specific helpers by name.
-    expect(src).toContain('compact3')
+    expect(src).toContain('fn refit')
     expect(src).toMatch(/Mode 6/i)
     expect(src).toMatch(/Mode 4/i)
+  })
+
+  it('keeps the f16 and f32 modules textually identical below the header', () => {
+    const view: AnyProto = Object.create(BC7Encoder.prototype)
+    expect(moduleBody(view.wgslSourceFastF16())).toBe(moduleBody(view.wgslSource()))
   })
 })
 
@@ -232,11 +269,15 @@ describe('ASTC4x4Encoder', () => {
     expect(src).toContain('@compute')
     expect(src).toContain('@workgroup_size')
     // Sanity: the shader exposes the ASTC-specific helpers by name.
-    expect(src).toContain('principal_axis4')
-    expect(src).toContain('proj_fit')
-    // All three block classes are packed by the shader.
-    expect(src).toContain('0x253u')
-    expect(src).toContain('0x053u')
-    expect(src).toContain('0x042u')
+    expect(src).toContain('fn quant(')
+    expect(src).toContain('fn quint_enc(')
+    // Every layout is packed by the shader (block mode | CEM << 13).
+    for (const head of ['0x253u', '0x10242u', '0x10053u', '0x10442u', '0x18053u', '0x18442u'])
+      expect(src).toContain(head)
+  })
+
+  it('keeps the f16 and f32 modules textually identical below the header', () => {
+    const view: AnyProto = Object.create(ASTC4x4Encoder.prototype)
+    expect(moduleBody(view.wgslSourceFastF16())).toBe(moduleBody(view.wgslSource()))
   })
 })

@@ -2,8 +2,8 @@
 //
 // Needs WEBGL_compressed_texture_astc to be sampled. Mobile / Apple colour
 // format on the WebGL path. As on the WebGPU side, ASTC has no 2-channel mode,
-// so a 'normal' hint requires the caller to pre-swizzle (surfaced via
-// `astcNormalRemap`). See WebGLBlockEncoder for the pipeline.
+// so normal maps are stored as plain linear RGB (see selectFormat.ts). See
+// WebGLBlockEncoder for the pipeline.
 
 import fragSource from './glsl/astc4x4.frag.glsl'
 import { WebGLBlockEncoder } from './WebGLBlockEncoder.js'

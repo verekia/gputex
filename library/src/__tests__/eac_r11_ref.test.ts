@@ -1,6 +1,6 @@
 import { _internal, decodeEACR11Block, encodeEACR11Block } from '../eac_r11_ref.js'
 
-const { MODIFIERS, CANDIDATES, SHAPE_BUCKETS, decode11, spanBucket } = _internal
+const { MODIFIERS, CANDIDATES, SHAPE_BUCKETS, decode11, decodePick, spanBucket } = _internal
 
 // Deterministic PRNG so failures reproduce.
 function mulberry32(seed: number): () => number {
@@ -35,34 +35,38 @@ describe('EAC R11 tables', () => {
     }
   })
 
-  it('the candidate table holds two valid picks per (span, shape) cell', () => {
+  it('the candidate table holds two 9-bit picks per (span, shape) cell', () => {
     expect(SHAPE_BUCKETS).toBe(4)
     expect(CANDIDATES.length).toBe(41 * SHAPE_BUCKETS)
     for (const entry of CANDIDATES) {
-      expect(entry).toBeLessThan(1 << 12)
-      for (let k = 0; k < 2; k++) expect(((entry >> (6 * k)) & 63) >> 4).toBeLessThan(3)
+      expect(entry).toBeLessThan(1 << 18)
+      const picks = [0, 1].map(i => JSON.stringify(decodePick(entry, i)))
+      expect(new Set(picks).size).toBe(2)
     }
   })
 
   it('multiplier-0 candidates only appear where spans are a few levels', () => {
     CANDIDATES.forEach((entry, cell) => {
-      for (let k = 0; k < 2; k++) {
-        if (((entry >> (6 * k)) & 63) >> 4 === 2) expect(Math.floor(cell / SHAPE_BUCKETS)).toBeLessThanOrEqual(5)
+      for (let i = 0; i < 2; i++) {
+        if (decodePick(entry, i).rule === 3) expect(Math.floor(cell / SHAPE_BUCKETS)).toBeLessThanOrEqual(6)
       }
     })
   })
 
-  it('span buckets cover 0..255 → 0..40, one per span below 32, 40 = full range', () => {
+  it('span buckets cover 0..255 → 0..40, one per span below 8, eight per octave of span + 8', () => {
     const seen = new Set<number>()
     for (let s = 0; s < 256; s++) {
       const b = spanBucket(s)
       expect(b).toBeGreaterThanOrEqual(0)
       expect(b).toBeLessThan(41)
-      if (s < 32) expect(b).toBe(s)
+      if (s < 8) expect(b).toBe(s)
+      // What the shaders compute: float exponent and top mantissa bits.
+      expect(b).toBe((new Uint32Array(new Float32Array([s + 8]).buffer)[0]! >>> 20) - 1040)
       seen.add(b)
     }
     expect(seen.size).toBe(41)
-    expect(spanBucket(255)).toBe(40)
+    expect(spanBucket(247)).toBe(39)
+    expect(spanBucket(248)).toBe(40)
   })
 })
 
@@ -178,9 +182,9 @@ describe('EAC R11 encoder', () => {
       fastTotal += fast
       highTotal += high
     }
-    // The two-candidate search stays within ~2 dB of the exhaustive one
-    // even on uniform noise, its worst case.
-    expect(fastTotal).toBeLessThan(highTotal * 1.6)
+    // The two-pick search stays within ~1.5 dB of the exhaustive one even
+    // on uniform noise, its worst case.
+    expect(fastTotal).toBeLessThan(highTotal * 1.4)
   })
 
   it('handles full-range noise without leaving the valid field ranges', () => {

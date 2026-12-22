@@ -36,7 +36,7 @@ export interface WebGLFormatSelection {
   format: TextureFormat | null
   /** null when `format` is null. */
   encoderClass: WebGLEncoderConstructor | null
-  /** True when the chosen path is ASTC *and* the hint is 'normal' (caller must pre-swizzle). */
+  /** True when the chosen path is ASTC *and* the hint is 'normal' (plain RGB; see selectFormat.ts). */
   astcNormalRemap: boolean
 }
 
@@ -48,8 +48,9 @@ export function selectWebGLFormat(
   options: SelectFormatOptions = {},
 ): WebGLFormatSelection {
   const { colorSpace = 'srgb', preferredFormat, quality = 'high' } = options
-  // Single-channel data is linear whatever the caller's colour space.
-  const srgb = colorSpace === 'srgb' && hint !== 'singleChannel'
+  // Normals and single-channel data are linear whatever the caller's colour
+  // space.
+  const srgb = colorSpace === 'srgb' && hint !== 'singleChannel' && hint !== 'normal'
   const astc = (astcNormalRemap: boolean): WebGLFormatSelection => ({
     format: srgb ? TextureFormat.ASTC_4x4_SRGB : TextureFormat.ASTC_4x4,
     encoderClass: ASTC4x4WebGLEncoder,

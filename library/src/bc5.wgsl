@@ -1,49 +1,19 @@
-// BC5 (RGTC2) compute shader encoder.
+// BC5 (RGTC2) compute shader encoder — f32 fallback for devices without
+// shader-f16.
 //
-// Each invocation encodes one 4x4 pixel block into a 16-byte BC5 block
-// written as 4 x u32 into the destination storage buffer. This is the f32
-// fallback; bc5_fast_f16.wgsl is the same algorithm and is preferred when
-// the device reports shader-f16.
+// Same text as bc5_fast_f16.wgsl with `h` aliased to f32: keep the two in
+// step. The algorithm and the measurements are documented there.
+// webgl/glsl/bc5.frag.glsl is the GLSL port of this file.
 //
-// BC5 = two BC4 blocks concatenated:
-//   block bytes  0..7  : BC4 of R channel (normal.x for tangent-space normals)
-//   block bytes  8..15 : BC4 of G channel (normal.y)
-//
-// Each BC4 half-block (8 bytes):
-//   byte 0     : red0 (8-bit endpoint)
-//   byte 1     : red1 (8-bit endpoint)
-//   bytes 2..7 : 16 × 3-bit indices, LSB-first, pixel 0 at bit 0
-//
-// We always produce the 6-interpolation mode (red0 > red1). See `bc4_ref.ts`
-// for the reference this encoder is validated against.
-//
-// Same algorithm as bc5_fast_f16.wgsl (see that file for the full notes):
-//   • both channels processed in the same fused passes, texels held as
-//     quad-major vec4s per channel (the gather layout);
-//   • seed at the per-channel extremes (spans ≤ 7: a lossless 7-wide
-//     window); pass-1 levels come from that range inset by ~5.5/256 of the
-//     span and accumulate MOMENTS (ΣL, ΣL², Σd, ΣL·d with d = v − r0) — the
-//     seed covers the data, so pass 1 needs no clamp;
-//   • refit = the least-squares line through those levels straight off the
-//     moments (den = 16ΣL² − (ΣL)² = 0 keeps the seed), both channels as
-//     branch-free vec2 lanes;
-//   • pass 2 derives the levels ONCE, against the refit endpoints — full
-//     reprojection quality — then an offset round shifts both endpoints by
-//     the rounded mean residual of those levels (never worse on them);
-//   • the 16 texel reads are 8 textureGather fetches (4 quads × R,G)
-//     through a clamp-to-edge sampler, byte-identical to per-texel loads;
-//   • 3-bit levels pack as Σ L·8^k in f32 (exact below 2^24), then one
-//     SWAR level → BC4 index map (0→0, 7→1, L→L+1) per 24-bit word.
-// Values are kept in the [0,255] f32 domain throughout.
-
-struct Params {
-  blocks_x: u32,
-  blocks_y: u32,
-  width:    u32,
-  height:   u32,
-  y0:       u32, // first block row of this dispatch (row-band encodes)
-};
-
+// BC5 block layout (16 bytes): BC4 block of R, then BC4 block of G.
+// BC4 block layout (little-endian): red0, red1, then 16 × 3-bit indices,
+// pixel 0 at bit 16. red0 > red1 selects the 6-interpolation palette:
+//   idx 0 -> red0, idx 1 -> red1, idx n + 2 -> ((6 − n)·red0 + (n + 1)·red1) / 7
+// Equal end points decode to that value in either mode with index 0.
+alias h = f32;
+alias h2 = vec2<f32>;
+alias h4 = vec4<f32>;
+struct Params { blocks_x: u32, blocks_y: u32, width: u32, height: u32, y0: u32, };
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> dst: array<u32>;
 @group(0) @binding(2) var<uniform> params: Params;
@@ -54,22 +24,25 @@ struct Params {
 // SATURATING conversion (compares + selects around the convert).
 const MAGIC = 8388608.0;
 const MAGIC_BITS = 0x4B000000u;
-fn fu2(x: vec2<f32>) -> vec2<u32> {
-  return bitcast<vec2<u32>>(x + MAGIC) ^ vec2<u32>(MAGIC_BITS);
+fn fu2(x: vec2<f32>) -> vec2<u32> { return bitcast<vec2<u32>>(x + MAGIC) ^ vec2<u32>(MAGIC_BITS); }
+fn fu4(x: vec4<f32>) -> vec4<u32> { return bitcast<vec4<u32>>(x + MAGIC) ^ vec4<u32>(MAGIC_BITS); }
+
+// Horizontal sum of one quad, and maximum of a block given as four quads.
+fn hsum(v: h4) -> h { return (v.x + v.y) + (v.z + v.w); }
+fn bmax(a: h4, b: h4, c: h4, d: h4) -> h {
+  let m = max(max(a, b), max(c, d));
+  return max(max(m.x, m.y), max(m.z, m.w));
 }
 
-// Edge blocks: one quad's R and G from four clamped texel loads, in gather
-// order (x=(0,1) y=(1,1) z=(1,0) w=(0,0)).
-struct QuadRG {
-  r: vec4<f32>,
-  g: vec4<f32>,
-};
-fn load_quad(qo: vec2<i32>, mx: vec2<i32>) -> QuadRG {
-  let cx = textureLoad(src_tex, min(qo + vec2<i32>(0, 1), mx), 0);
-  let cy = textureLoad(src_tex, min(qo + vec2<i32>(1, 1), mx), 0);
-  let cz = textureLoad(src_tex, min(qo + vec2<i32>(1, 0), mx), 0);
-  let cw = textureLoad(src_tex, min(qo, mx), 0);
-  return QuadRG(vec4<f32>(cx.r, cy.r, cz.r, cw.r), vec4<f32>(cx.g, cy.g, cz.g, cw.g));
+// Edge blocks: R and G of one 2×2 quad from four clamped texel loads, in
+// gather order (x=(0,1) y=(1,1) z=(1,0) w=(0,0)).
+struct QuadRG { r: h4, g: h4 };
+fn load_quad(p: vec2<i32>, mx: vec2<i32>) -> QuadRG {
+  let x = textureLoad(src_tex, min(p + vec2<i32>(0, 1), mx), 0);
+  let y = textureLoad(src_tex, min(p + vec2<i32>(1, 1), mx), 0);
+  let z = textureLoad(src_tex, min(p + vec2<i32>(1, 0), mx), 0);
+  let w = textureLoad(src_tex, min(p, mx), 0);
+  return QuadRG(h4(vec4<f32>(x.r, y.r, z.r, w.r) * 255.0), h4(vec4<f32>(x.g, y.g, z.g, w.g) * 255.0));
 }
 
 // 8 packed 3-bit levels → BC4 indices (0→0, 7→1, L→L+1 otherwise).
@@ -78,137 +51,98 @@ fn lvl_to_idx(x: u32) -> u32 {
   return y ^ (~((y >> 1u) | (y >> 2u)) & 0x249249u);
 }
 
-// Per-quad pixel weights 8^k (gather order x,y,z,w = (0,1),(1,1),(1,0),(0,0)).
-const W0 = vec4<f32>(4096.0, 32768.0, 8.0, 1.0);
-const W1 = vec4<f32>(262144.0, 2097152.0, 512.0, 64.0);
+// One quad's levels as two half-rows of 3-bit fields: x = texels (0,0)
+// (1,0), y = (0,1) (1,1).
+fn half_rows(l: h4) -> vec2<f32> { return vec2<f32>(h2(l.w + l.z * h(8.0), l.x + l.y * h(8.0))); }
+
+// One BC4 block from 16 values in [0, 255], given as four quads.
+fn encode_channel(v0: h4, v1: h4, v2: h4, v3: h4) -> vec2<u32> {
+  let hi = max(bmax(v0, v1, v2, v3), h(7.0));
+  let d0 = hi - v0; let d1 = hi - v1; let d2 = hi - v2; let d3 = hi - v3;
+  let r = bmax(d0, d1, d2, d3);
+  let m = (f32(hsum(d0 + d1)) + f32(hsum(d2 + d3))) * (1.0 / 16.0);
+  let top = f32(hi);
+
+  // Seed levels, and the least-squares line d ≈ e0 + s·L through them. Its
+  // end points, rounded: q0 = hi − red0, q1 = hi − red1. (All texels on one
+  // level, a flat block: s = 0, both ends at the mean.)
+  let k0 = h(7.3125) / max(r, h(7.3125));
+  let o0 = select(h(0.34375), h(0.5), r < h(7.5));
+  let a0 = floor(d0 * k0 + o0); let a1 = floor(d1 * k0 + o0);
+  let a2 = floor(d2 * k0 + o0); let a3 = floor(d3 * k0 + o0);
+  let sL = f32(hsum(a0 + a1 + a2 + a3));
+  let sLL = f32(hsum(a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3));
+  let ld = vec4<f32>(a0 * d0 + a1 * d1 + a2 * d2 + a3 * d3);
+  let s = ((ld.x + ld.y) + (ld.z + ld.w) - sL * m) / max(sLL - sL * sL * (1.0 / 16.0), 0.5);
+  let e0 = m - s * sL * (1.0 / 16.0);
+  var q0 = max(floor(e0 + 0.5), top - 255.0);
+  var q1 = min(floor(e0 + s * 7.0 + 0.5), top);
+
+  // Nearest levels on that line.
+  let k = h(1.0 / max(q1 - q0, 1.0));
+  let o = -h(q0) * k;
+  let l0 = floor(saturate(d0 * k + o) * h(7.0) + h(0.5));
+  let l1 = floor(saturate(d1 * k + o) * h(7.0) + h(0.5));
+  let l2 = floor(saturate(d2 * k + o) * h(7.0) + h(0.5));
+  let l3 = floor(saturate(d3 * k + o) * h(7.0) + h(0.5));
+
+  // Both ends move by the block's rounded mean error, ΣL / 7 / 16 along.
+  let x = floor(m - q0 - (q1 - q0) * f32(hsum(l0 + l1 + l2 + l3)) * (1.0 / 112.0) + 0.5);
+  let y = clamp(x, top - 255.0 - q0, top - q1);
+  q0 = q0 + y;
+  q1 = q1 + y;
+
+  // Packed as 3-bit fields in float (12 bits per half row).
+  let w = fu4(vec4<f32>(half_rows(l0), half_rows(l2)) + vec4<f32>(half_rows(l1), half_rows(l3)) * 64.0);
+  let ia = lvl_to_idx(w.x | (w.y << 12u));
+  let ib = lvl_to_idx(w.z | (w.w << 12u));
+  let e = fu2(vec2<f32>(top - q0, top - q1));
+  return vec2<u32>(e.x | (e.y << 8u) | (ia << 16u), (ia >> 16u) | (ib << 8u));
+}
 
 @compute @workgroup_size(8, 8, 1)
 fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
   // Row-band encodes dispatch a slice of the block grid starting at row y0.
   let gid = vec3<u32>(gid_raw.x, gid_raw.y + params.y0, gid_raw.z);
-  if (gid.x >= params.blocks_x || gid.y >= params.blocks_y) {
-    return;
-  }
+  if (gid.x >= params.blocks_x || gid.y >= params.blocks_y) { return; }
   let bi = gid.y * params.blocks_x + gid.x;
   let base = vec2<i32>(i32(gid.x) * 4, i32(gid.y) * 4);
 
-  // Load 4×4 R and G as quad-major vec4s in gather order (w=(0,0) z=(1,0)
-  // x=(0,1) y=(1,1) of quad q = (x ≥ 2) + 2·(y ≥ 2)). Interior blocks read
-  // via 8 gathers normalised by the PHYSICAL (padded) texture size; blocks
-  // straddling the source edge of a non-multiple-of-4 image fall back to
-  // per-texel loads clamped to the last real texel (the padding strip is
-  // zero-initialised — see bc5_fast_f16.wgsl).
-  var vr: array<vec4<f32>, 4>;
-  var vg: array<vec4<f32>, 4>;
+  // The block as four quads in gather order. Interior blocks gather at the
+  // point between each quad's texel centres, normalised by the PHYSICAL
+  // (padded) texture size; blocks straddling the source edge clamp instead.
+  var r0: h4; var r1: h4; var r2: h4; var r3: h4;
+  var g0: h4; var g1: h4; var g2: h4; var g3: h4;
   if (u32(base.x) + 4u <= params.width && u32(base.y) + 4u <= params.height) {
-    // Unrolled: runtime-indexed vr[q]/vg[q] writes cost ~1% GPU.
-    let cc = (vec2<f32>(base) + 1.0) / vec2<f32>(textureDimensions(src_tex));
-    vr[0] = textureGather(0, src_tex, smp, cc) * 255.0;
-    vg[0] = textureGather(1, src_tex, smp, cc) * 255.0;
-    vr[1] = textureGather(0, src_tex, smp, cc, vec2<i32>(2, 0)) * 255.0;
-    vg[1] = textureGather(1, src_tex, smp, cc, vec2<i32>(2, 0)) * 255.0;
-    vr[2] = textureGather(0, src_tex, smp, cc, vec2<i32>(0, 2)) * 255.0;
-    vg[2] = textureGather(1, src_tex, smp, cc, vec2<i32>(0, 2)) * 255.0;
-    vr[3] = textureGather(0, src_tex, smp, cc, vec2<i32>(2, 2)) * 255.0;
-    vg[3] = textureGather(1, src_tex, smp, cc, vec2<i32>(2, 2)) * 255.0;
+    let uv = (vec2<f32>(base) + 1.0) / vec2<f32>(textureDimensions(src_tex));
+    r0 = h4(textureGather(0, src_tex, smp, uv) * 255.0);
+    g0 = h4(textureGather(1, src_tex, smp, uv) * 255.0);
+    r1 = h4(textureGather(0, src_tex, smp, uv, vec2<i32>(2, 0)) * 255.0);
+    g1 = h4(textureGather(1, src_tex, smp, uv, vec2<i32>(2, 0)) * 255.0);
+    r2 = h4(textureGather(0, src_tex, smp, uv, vec2<i32>(0, 2)) * 255.0);
+    g2 = h4(textureGather(1, src_tex, smp, uv, vec2<i32>(0, 2)) * 255.0);
+    r3 = h4(textureGather(0, src_tex, smp, uv, vec2<i32>(2, 2)) * 255.0);
+    g3 = h4(textureGather(1, src_tex, smp, uv, vec2<i32>(2, 2)) * 255.0);
   } else {
     let mx = vec2<i32>(i32(params.width) - 1, i32(params.height) - 1);
-    let l0 = load_quad(base + vec2<i32>(0, 0), mx);
-    let l1 = load_quad(base + vec2<i32>(2, 0), mx);
-    let l2 = load_quad(base + vec2<i32>(0, 2), mx);
-    let l3 = load_quad(base + vec2<i32>(2, 2), mx);
-    vr[0] = l0.r * 255.0;
-    vg[0] = l0.g * 255.0;
-    vr[1] = l1.r * 255.0;
-    vg[1] = l1.g * 255.0;
-    vr[2] = l2.r * 255.0;
-    vg[2] = l2.g * 255.0;
-    vr[3] = l3.r * 255.0;
-    vg[3] = l3.g * 255.0;
+    let q0 = load_quad(base, mx);
+    r0 = q0.r;
+    g0 = q0.g;
+    let q1 = load_quad(base + vec2<i32>(2, 0), mx);
+    r1 = q1.r;
+    g1 = q1.g;
+    let q2 = load_quad(base + vec2<i32>(0, 2), mx);
+    r2 = q2.r;
+    g2 = q2.g;
+    let q3 = load_quad(base + vec2<i32>(2, 2), mx);
+    r3 = q3.r;
+    g3 = q3.g;
   }
-  let mnr = min(min(vr[0], vr[1]), min(vr[2], vr[3]));
-  let mxr = max(max(vr[0], vr[1]), max(vr[2], vr[3]));
-  let mng = min(min(vg[0], vg[1]), min(vg[2], vg[3]));
-  let mxg = max(max(vg[0], vg[1]), max(vg[2], vg[3]));
-  let vmin = vec2<f32>(min(min(mnr.x, mnr.y), min(mnr.z, mnr.w)), min(min(mng.x, mng.y), min(mng.z, mng.w)));
-  let vmax = vec2<f32>(max(max(mxr.x, mxr.y), max(mxr.z, mxr.w)), max(max(mxg.x, mxg.y), max(mxg.z, mxg.w)));
-
-  // Seed endpoints at the per-channel extremes (round-to-nearest, the same
-  // rule the CPU reference uses); spans ≤ 7 (incl. flat blocks) seed a
-  // 7-wide window instead, whose levels land on every integer the block
-  // holds — lossless, and the refit keeps it.
-  let vhi = clamp(floor(vmax + 0.5), vec2<f32>(0.0), vec2<f32>(255.0));
-  let vlo = clamp(floor(vmin + 0.5), vec2<f32>(0.0), vec2<f32>(255.0));
-  let small = vhi - vlo <= vec2<f32>(7.0);
-  let r1f = select(vlo, min(vlo, vec2<f32>(248.0)), small);
-  let r0f = select(vhi, r1f + 7.0, small);
-  // Pass-1 levels come from the seed range INSET by ~5.5/256 of the span
-  // on both ends: scale ×7.3125/7, offset ½ − 0.15625 (exact dyadic
-  // constants, so the WebGL port folds them identically).
-  let scale = vec2<f32>(7.3125) / (r1f - r0f);
-
-  // Pass 1, both channels — MOMENTS only. t = d·scale ∈ [0,7.3125] (the seed
-  // covers the data), L = floor(t + 11/32) ∈ [0,7], no clamp.
-  var sL = vec2<f32>(0.0); var sLL = vec2<f32>(0.0);
-  var sd = vec2<f32>(0.0); var sLd = vec2<f32>(0.0);
-  for (var q: u32 = 0u; q < 4u; q = q + 1u) {
-    let dr = vr[q] - r0f.x;
-    let dg = vg[q] - r0f.y;
-    let Lr = floor(dr * scale.x + 0.34375);
-    let Lg = floor(dg * scale.y + 0.34375);
-    sL = sL + vec2<f32>(dot(Lr, vec4<f32>(1.0)), dot(Lg, vec4<f32>(1.0)));
-    sLL = sLL + vec2<f32>(dot(Lr, Lr), dot(Lg, Lg));
-    sd = sd + vec2<f32>(dot(dr, vec4<f32>(1.0)), dot(dg, vec4<f32>(1.0)));
-    sLd = sLd + vec2<f32>(dot(Lr, dr), dot(Lg, dg));
-  }
-
-  // Refit: least-squares line v ≈ r0 + α + β·L through the pass-1 levels,
-  // straight off the moments; den = 0 ⟺ every pixel on one level — keep
-  // the seed then. Endpoints clamp to [0,255], NOT the block's value
-  // range: for a scalar channel, endpoints beyond the data range are often
-  // genuinely optimal and there is no colour axis to bend.
-  let den = 16.0 * sLL - sL * sL;
-  let beta = (16.0 * sLd - sL * sd) / den;
-  let e0 = r0f + (sd - beta * sL) * (1.0 / 16.0);
-  let q0f = floor(clamp(e0, vec2<f32>(0.0), vec2<f32>(255.0)) + 0.5);
-  let q1f = floor(clamp(e0 + 7.0 * beta, vec2<f32>(0.0), vec2<f32>(255.0)) + 0.5);
-  let acc = (den > vec2<f32>(0.0)) & (q0f > q1f);
-  let n0f = select(r0f, q0f, acc);
-  let n1f = select(r1f, q1f, acc);
-
-  // Pass 2, both channels — levels against the refit endpoints, packed as
-  // Σ L·8^k (A = pixels 0..7, B = pixels 8..15), plus ΣL for the offset
-  // round.
-  let sc2 = vec2<f32>(7.0) / (n1f - n0f);
-  var pk = vec4<f32>(0.0); // (Ax, Bx, Ay, By)
-  var sL2 = vec2<f32>(0.0);
-  for (var q: u32 = 0u; q < 4u; q = q + 1u) {
-    let Lr = clamp(floor((vr[q] - n0f.x) * sc2.x + 0.5), vec4<f32>(0.0), vec4<f32>(7.0));
-    let Lg = clamp(floor((vg[q] - n0f.y) * sc2.y + 0.5), vec4<f32>(0.0), vec4<f32>(7.0));
-    let w = select(W0, W1, (q & 1u) == 1u);
-    let hi = q >= 2u;
-    let pr = dot(Lr, w);
-    let pg = dot(Lg, w);
-    pk = pk + vec4<f32>(select(pr, 0.0, hi), select(0.0, pr, hi), select(pg, 0.0, hi), select(0.0, pg, hi));
-    sL2 = sL2 + vec2<f32>(dot(Lr, vec4<f32>(1.0)), dot(Lg, vec4<f32>(1.0)));
-  }
-
-  // Offset round: shift both endpoints by the rounded mean residual of the
-  // shipped levels (a whole-level shift moves every palette entry equally,
-  // so the error on these indices can only drop, under any decoder).
-  let res = sd + 16.0 * (r0f - n0f) - (n1f - n0f) * sL2 * (1.0 / 7.0);
-  let sh = clamp(floor(res * (1.0 / 16.0) + 0.5), -n1f, vec2<f32>(255.0) - n0f);
-  let m0 = fu2(n0f + sh);
-  let m1 = fu2(n1f + sh);
-  let iAx = lvl_to_idx(u32(pk.x));
-  let iBx = lvl_to_idx(u32(pk.y));
-  let iAy = lvl_to_idx(u32(pk.z));
-  let iBy = lvl_to_idx(u32(pk.w));
-
-  // BC5 block = R half (bytes 0..7) || G half (bytes 8..15) = 4 u32s.
+  let r = encode_channel(r0, r1, r2, r3);
+  let g = encode_channel(g0, g1, g2, g3);
   let o = bi * 4u;
-  dst[o] = m0.x | (m1.x << 8u) | (iAx << 16u);
-  dst[o + 1u] = (iAx >> 16u) | (iBx << 8u);
-  dst[o + 2u] = m0.y | (m1.y << 8u) | (iAy << 16u);
-  dst[o + 3u] = (iAy >> 16u) | (iBy << 8u);
+  dst[o] = r.x;
+  dst[o + 1u] = r.y;
+  dst[o + 2u] = g.x;
+  dst[o + 3u] = g.y;
 }

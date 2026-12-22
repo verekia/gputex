@@ -168,9 +168,9 @@ export interface CompressResult {
    */
   backend: 'webgpu' | 'webgl' | 'none'
   /**
-   * True iff the chosen format is ASTC and the hint was 'normal'. The
-   * caller must apply the (R, W) → (x, y) swizzle in the material — ASTC
-   * has no 2-channel mode, so normal maps ride the RGBA path.
+   * True iff the chosen format is ASTC and the hint was 'normal'. ASTC has
+   * no 2-channel mode, so the texture holds the image's RGB unchanged: read
+   * X and Y from `.rg`. No swizzle is applied or needed.
    */
   astcNormalRemap: boolean
   width: number

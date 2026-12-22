@@ -2,17 +2,10 @@
 // BC7 (BPTC) mode-6 / mode-4 fragment-shader encoder — WebGL2 port of
 // bc7.wgsl.
 //
-// One fragment per 4×4 block → 16-byte block as 4 × u32 in outColor. Per
-// block the covariance picks mode 6 (one RGBA line, 16 levels) or mode 4
-// (one channel split off into its own scalar plane, the other three on a
-// line; 2-bit + 3-bit index sets), both then encoded by the same extents +
-// stored-projection index passes. Gray + opaque blocks take an integer 1-D
-// tail: lossless for spans ≤ 15 with odd endpoints (alpha exactly 255),
-// alpha-aware scalar LSQ refit above. See bc7_fast_f16.wgsl for the design,
-// the mode-decision model, the bit layouts and the measurements.
-//
-// Same arithmetic, in the same order, as bc7.wgsl — the two produce the
-// same blocks.
+// One fragment per 4×4 block → 16-byte block as 4 × u32 in outColor. A
+// statement-for-statement port: same mode decision, same arithmetic, same
+// packing. Design, bit layouts and measurements are documented in
+// bc7_fast_f16.wgsl.
 
 precision highp float;
 precision highp int;
@@ -23,357 +16,310 @@ uniform int uFlipY;
 
 layout(location = 0) out uvec4 outColor;
 
-// Mode-4 endpoint-precision charge (8-bit² covariance units).
-const float N4 = 38.1;
+// Horizontal reductions of one quad, and of a block given as four quads.
+float hmin(vec4 v) { return min(min(v.x, v.y), min(v.z, v.w)); }
+float hmax(vec4 v) { return max(max(v.x, v.y), max(v.z, v.w)); }
+float hsum(vec4 v) { return (v.x + v.y) + (v.z + v.w); }
+float bmin(vec4 a, vec4 b, vec4 c, vec4 d) { return hmin(min(min(a, b), min(c, d))); }
+float bmax(vec4 a, vec4 b, vec4 c, vec4 d) { return hmax(max(max(a, b), max(c, d))); }
+float bsum(vec4 a, vec4 b, vec4 c, vec4 d) { return hsum((a + b) + (c + d)); }
+float fsum(vec4 a, vec4 b, vec4 c, vec4 d) { vec4 s = (a + b) + (c + d); return (s.x + s.y) + (s.z + s.w); }
 
-// Per-invocation scratch (mirrors the WGSL function-scope arrays).
-vec4 gPixels[16];
-float gT[16];
-
-// Nibble-slot compaction for the mode-4 index fields.
-uint compact2(uint x) {
-  uint y = (x | (x >> 2u)) & 0x0F0F0F0Fu;
-  y = (y | (y >> 4u)) & 0x00FF00FFu;
-  return (y | (y >> 8u)) & 0x0000FFFFu;
+// One 2×2 quad, one vec4 per channel: x = (0,1), y = (1,1), z = (1,0),
+// w = (0,0) (textureGather component order, as in the WGSL).
+struct Quad { vec4 r; vec4 g; vec4 b; vec4 a; };
+vec4 texel(int x, int y) {
+  return texelFetch(uSrc, ivec2(x, (uFlipY != 0) ? (uSrcSize.y - 1 - y) : y), 0);
 }
-uint compact3(uint x) {
-  uint y = (x & 0x07070707u) | ((x >> 1u) & 0x38383838u);
-  y = (y & 0x003F003Fu) | ((y >> 2u) & 0x0FC00FC0u);
-  return (y & 0x00000FFFu) | ((y >> 4u) & 0x00FFF000u);
+Quad load_quad(ivec2 x, ivec2 y) {
+  vec4 p = texel(x.x, y.y);
+  vec4 q = texel(x.y, y.y);
+  vec4 r = texel(x.y, y.x);
+  vec4 s = texel(x.x, y.x);
+  return Quad(vec4(p.x, q.x, r.x, s.x), vec4(p.y, q.y, r.y, s.y), vec4(p.z, q.z, r.z, s.z), vec4(p.w, q.w, r.w, s.w));
 }
 
-// Gray + opaque block (every texel R == G == B, A == 255) from gPixels[].x,
-// packed straight into the 4 block words. 8-bit endpoints E = 2q + p; RGB
-// share q, alpha is 254 + p.
-uvec4 encodeGray(float vmin, float vmax) {
-  float e0 = vmin;
-  float e1 = vmax;
-  if (vmax - vmin <= 15.0) {
-    // LOSSLESS: integer endpoints ≤ 15 apart cover every integer between
-    // them and round(15·(v − e0)/d) selects it; even endpoints step outward
-    // while the span stays ≤ 15 so both p-bits are 1 (alpha 255).
-    if (fract(e0 * 0.5) == 0.0 && e0 > 0.0 && e1 - e0 < 15.0) { e0 -= 1.0; }
-    if (fract(e1 * 0.5) == 0.0 && e1 < 255.0 && e1 - e0 < 15.0) { e1 += 1.0; }
-  } else {
-    // Moment-form scalar LSQ refit on the seed levels, all four p-bit
-    // combinations priced including the alpha term, accept-if-better.
-    float k1 = 15.0 / (vmax - vmin);
-    float k0 = 0.5 - vmin * k1;
-    float sL = 0.0;
-    float sLL = 0.0;
-    float sv = 0.0;
-    float sLv = 0.0;
-    for (int k = 0; k < 16; k++) {
-      float v = gPixels[k].x;
-      float L = floor(v * k1 + k0);
-      sL += L;
-      sLL += L * L;
-      sv += v;
-      sLv += L * v;
-    }
-    float C = sLL * (1.0 / 225.0);
-    float B = sL * (1.0 / 15.0) - C;
-    float A = 16.0 - sL * (2.0 / 15.0) + C;
-    float Y = sLv * (1.0 / 15.0);
-    float X = sv - Y;
-    float det = A * C - B * B;
-    if (det > 1e-3) {
-      float s0 = clamp((C * X - B * Y) / det, 0.0, 255.0);
-      float s1 = clamp((A * Y - B * X) / det, 0.0, 255.0);
-      // price(e0, e1, p0, p1) up to the block constant: RGB ×3 + alpha.
-      float ps0 = vmin - 2.0 * floor(vmin * 0.5);
-      float ps1 = vmax - 2.0 * floor(vmax * 0.5);
-      float best = 3.0 * (A * vmin * vmin + 2.0 * B * vmin * vmax + C * vmax * vmax - 2.0 * (X * vmin + Y * vmax))
-        + A * (1.0 - ps0) + 2.0 * B * (1.0 - ps0) * (1.0 - ps1) + C * (1.0 - ps1);
-      for (int pc = 0; pc < 4; pc++) {
-        float p0 = float(pc & 1);
-        float p1 = float(pc >> 1);
-        float c0 = 2.0 * clamp(floor((s0 - p0) * 0.5 + 0.5), 0.0, 127.0) + p0;
-        float c1 = 2.0 * clamp(floor((s1 - p1) * 0.5 + 0.5), 0.0, 127.0) + p1;
-        float pr = 3.0 * (A * c0 * c0 + 2.0 * B * c0 * c1 + C * c1 * c1 - 2.0 * (X * c0 + Y * c1))
-          + A * (1.0 - p0) + 2.0 * B * (1.0 - p0) * (1.0 - p1) + C * (1.0 - p1);
-        if (pr < best) {
-          best = pr;
-          e0 = c0;
-          e1 = c1;
-        }
-      }
-    }
-  }
-  uint glo = 0u;
-  uint ghi = 0u;
-  if (e1 != e0) {
-    float k1 = 15.0 / (e1 - e0);
-    float k0 = 0.5 - e0 * k1;
-    for (int k = 0; k < 8; k++) {
-      float sg = clamp(floor(gPixels[k].x * k1 + k0), 0.0, 15.0);
-      glo |= uint(sg) << uint(k * 4);
-    }
-    for (int k = 8; k < 16; k++) {
-      float sg = clamp(floor(gPixels[k].x * k1 + k0), 0.0, 15.0);
-      ghi |= uint(sg) << uint((k - 8) * 4);
-    }
-  }
-  uint u0 = uint(e0);
-  uint u1 = uint(e1);
-  // Anchor rule: pixel 0's index MSB must be 0 — swap + reflect (bitwise NOT).
-  if ((glo & 0x8u) != 0u) {
-    uint t = u0; u0 = u1; u1 = t;
-    glo = ~glo; ghi = ~ghi;
-  }
-  uint q0 = u0 >> 1u;
-  uint q1 = u1 >> 1u;
-  return uvec4(
-    0x40u | (q0 << 7u) | (q1 << 14u) | (q0 << 21u) | (q1 << 28u),
-    (q1 >> 4u) | (q0 << 3u) | (q1 << 10u) | (127u << 17u) | (127u << 24u) | ((u0 & 1u) << 31u),
-    (u1 & 1u) | ((glo & 0x7u) << 1u) | (glo & 0xFFFFFFF0u),
-    ghi
-  );
+// One-dimensional least squares for one plane. t = projections relative to
+// their mean, tmin / tmax their extremes. Levels L come from the range
+// inset by δ/2 = 0.2 of a level at each end (they stay in [0, lmax] without
+// a clamp); the regression line t ≈ a + b·L gives the end points. All
+// texels on one level: keep the extremes.
+vec2 refit(vec4 t0, vec4 t1, vec4 t2, vec4 t3, float tmin, float tmax, float lmax) {
+  float k = (lmax + 0.4) / max(tmax - tmin, 0.02);
+  float o = 0.3 - tmin * k;
+  vec4 l0 = floor(t0 * k + o); vec4 l1 = floor(t1 * k + o);
+  vec4 l2 = floor(t2 * k + o); vec4 l3 = floor(t3 * k + o);
+  float sL = bsum(l0, l1, l2, l3);
+  float sLL = (dot(l0, l0) + dot(l1, l1)) + (dot(l2, l2) + dot(l3, l3));
+  float sLt = (dot(l0, t0) + dot(l1, t1)) + (dot(l2, t2) + dot(l3, t3));
+  float den = sLL - sL * sL * (1.0 / 16.0);
+  float b = sLt / max(den, 0.5);
+  float a = sL * b * (-1.0 / 16.0); // Σt = 0
+  return (den > 0.7 ? vec2(a, a + b * lmax) : vec2(tmin, tmax));
+}
+
+// One quad's indices as two half-rows: x = texels (0,0) (1,0), y = (0,1)
+// (1,1), fields st apart; four quads of them as the block's four rows.
+vec2 half_rows(vec4 w, float st) { return vec2(w.w + w.z * st, w.x + w.y * st); }
+uvec4 pack_rows(vec4 i0, vec4 i1, vec4 i2, vec4 i3, float st) {
+  vec4 p = vec4(half_rows(i0, st), half_rows(i2, st));
+  vec4 q = vec4(half_rows(i1, st), half_rows(i3, st));
+  return uvec4(p + q * (st * st));
+}
+
+// Endpoint quantiser for both modes. x ∈ [0, 255] → lev, the level the
+// decoder reconstructs, and code. one = one-hot mask of the split channel.
+struct Quant { vec4 lev; vec4 code; float p; };
+Quant quant(vec4 x, bool dual, vec4 one) {
+  // Mode 6: 7 bits + a p-bit shared by the four channels, the p with the
+  // lower error (alpha included): level 2·code + p.
+  vec4 a = min(floor(x * 0.5 + 0.5), vec4(127.0));
+  vec4 b = floor(x * 0.5);
+  vec4 ea = a * 2.0 - x;
+  vec4 eb = b * 2.0 + 1.0 - x;
+  bool odd = dot(eb, eb) < dot(ea, ea);
+  vec4 c6 = (odd ? b : a);
+  float p = (odd ? 1.0 : 0.0);
+  // Mode 4: 5 bits, 6 for the split channel, high bits replicated below.
+  vec4 c4 = floor(x * (one * (32.0 / 255.0) + (31.0 / 255.0)) + 0.5);
+  vec4 l4 = floor(c4 * (vec4(8.25) - one * 4.1875));
+  Quant o;
+  o.lev = (dual ? l4 : c6 * 2.0 + p);
+  o.code = (dual ? c4 : c6);
+  o.p = p;
+  return o;
 }
 
 void main() {
   ivec2 base = ivec2(gl_FragCoord.xy) * 4;
-  ivec2 mx = uSrcSize - ivec2(1);
 
-  // Load pass: texels (8-bit integer domain), bbox and the gray test.
-  vec4 lo = vec4(255.0);
-  vec4 hi = vec4(0.0);
-  float gd = 0.0;
-  ivec4 xs = min(ivec4(base.x) + ivec4(0, 1, 2, 3), ivec4(mx.x));
-  ivec4 ys = min(ivec4(base.y) + ivec4(0, 1, 2, 3), ivec4(mx.y));
-  for (int i = 0; i < 16; i++) {
-    int py = ys[i >> 2];
-    int sy = (uFlipY != 0) ? (uSrcSize.y - 1 - py) : py;
-    vec4 px = clamp(floor(texelFetch(uSrc, ivec2(xs[i & 3], sy), 0) * 255.0 + 0.5), vec4(0.0), vec4(255.0));
-    gPixels[i] = px;
-    lo = min(lo, px);
-    hi = max(hi, px);
-    gd = max(gd, max(abs(px.x - px.y), abs(px.x - px.z)));
-  }
+  // The block as four 2×2 quads per channel (quad 1 = top right, 2 = bottom
+  // left, 3 = bottom right). Edge blocks repeat the last row / column.
+  ivec4 xs = min(ivec4(base.x) + ivec4(0, 1, 2, 3), ivec4(uSrcSize.x - 1));
+  ivec4 ys = min(ivec4(base.y) + ivec4(0, 1, 2, 3), ivec4(uSrcSize.y - 1));
+  Quad c0 = load_quad(xs.xy, ys.xy); vec4 r0 = c0.r; vec4 g0 = c0.g; vec4 b0 = c0.b; vec4 a0 = c0.a;
+  Quad c1 = load_quad(xs.zw, ys.xy); vec4 r1 = c1.r; vec4 g1 = c1.g; vec4 b1 = c1.b; vec4 a1 = c1.a;
+  Quad c2 = load_quad(xs.xy, ys.zw); vec4 r2 = c2.r; vec4 g2 = c2.g; vec4 b2 = c2.b; vec4 a2 = c2.a;
+  Quad c3 = load_quad(xs.zw, ys.zw); vec4 r3 = c3.r; vec4 g3 = c3.g; vec4 b3 = c3.b; vec4 a3 = c3.a;
+  bool opaque = all(equal(min(min(a0, a1), min(a2, a3)), vec4(1.0)));
+  bool gray = opaque && all(equal(r0, g0)) && all(equal(r0, b0)) && all(equal(r1, g1)) && all(equal(r1, b1)) && all(equal(r2, g2)) && all(equal(r2, b2)) && all(equal(r3, g3)) && all(equal(r3, b3));
 
-  if (lo.w == 255.0 && gd == 0.0) {
-    outColor = encodeGray(lo.x, hi.x);
-    return;
-  }
+  uint w0 = 0u; uint w1 = 0u; uint w2 = 0u; uint w3 = 0u;
 
-  // Covariance (10 symmetric products) over d = px − p0, stored back into
-  // gPixels: every later pass works block-relative.
-  vec4 p0v = gPixels[0];
-  gPixels[0] = vec4(0.0);
-  vec4 sd = vec4(0.0);
-  vec4 cx = vec4(0.0);
-  vec3 cy = vec3(0.0);
-  vec2 cz = vec2(0.0);
-  float cw = 0.0;
-  for (int i = 1; i < 16; i++) {
-    vec4 d = gPixels[i] - p0v;
-    gPixels[i] = d;
-    sd = sd + d;
-    cx = cx + d.x * d;
-    cy = cy + d.y * d.yzw;
-    cz = cz + d.z * d.zw;
-    cw = cw + d.w * d.w;
-  }
-  vec4 md = sd * (1.0 / 16.0);
-  vec4 sd4 = sd * 0.25;
-  cx = cx - sd4.x * sd4;
-  cy = cy - sd4.y * sd4.yzw;
-  cz = cz - sd4.z * sd4.zw;
-  cw = cw - sd4.w * sd4.w;
-  vec4 diag = vec4(cx.x, cy.x, cz.x, cw);
-  float trace = diag.x + diag.y + diag.z + diag.w;
-
-  // Mode decision + fit axis. Flat blocks keep axis 0.
-  bool use4 = false;
-  bool idx1 = false;
-  uint ch = 0u;
-  vec4 cmask = vec4(1.0);
-  vec4 axisF = vec4(0.0);
-  if (trace > 0.254) {
-    float s = 1.0 / trace;
-    vec4 m0 = cx * s;
-    vec4 m1 = vec4(cx.y, cy) * s;
-    vec4 m2 = vec4(cx.z, cy.y, cz) * s;
-    vec4 m3 = vec4(cx.w, cy.z, cz.y, cw) * s;
-    vec4 axis = m0;
-    float dm = diag.x;
-    if (diag.y > dm) { axis = m1; dm = diag.y; }
-    if (diag.z > dm) { axis = m2; dm = diag.z; }
-    if (diag.w > dm) { axis = m3; }
-    axis = axis * inversesqrt(dot(axis, axis));
-    axis = vec4(dot(m0, axis), dot(m1, axis), dot(m2, axis), dot(m3, axis));
-    axis = vec4(dot(m0, axis), dot(m1, axis), dot(m2, axis), dot(m3, axis));
-    float a4 = max(dot(axis, axis), 1e-12);
-    axis = axis * inversesqrt(a4);
-    float lamn = sqrt(sqrt(a4));
-    float lam = lamn * trace;
-
-    // λ3 for all four scalar-channel candidates at once (lane c).
-    vec4 a2 = axis * axis;
-    vec4 nn = vec4(0.0);
-    { vec4 wr = lamn * axis.x - axis * m0; nn = nn + wr * wr * vec4(0.0, 1.0, 1.0, 1.0); }
-    { vec4 wr = lamn * axis.y - axis * m1; nn = nn + wr * wr * vec4(1.0, 0.0, 1.0, 1.0); }
-    { vec4 wr = lamn * axis.z - axis * m2; nn = nn + wr * wr * vec4(1.0, 1.0, 0.0, 1.0); }
-    { vec4 wr = lamn * axis.w - axis * m3; nn = nn + wr * wr * vec4(1.0, 1.0, 1.0, 0.0); }
-    vec4 l3v = sqrt(nn / max(vec4(1.0) - a2, vec4(1e-3))) * trace;
-    float d1 = max(max(diag.x, diag.y), max(diag.z, diag.w));
-    bvec4 oh1 = equal(diag, vec4(d1));
-    vec4 dr = mix(diag, vec4(-1.0), oh1);
-    float d2 = max(max(dr.x, dr.y), max(dr.z, dr.w));
-    l3v = clamp(l3v, mix(vec4(d1), vec4(d2), oh1), vec4(trace) - diag);
-
-    vec4 sb = max(l3v, diag) * (48.0 / 49.0) + min(l3v, diag) * (8.0 / 9.0);
-    float smax = max(max(sb.x, sb.y), max(sb.z, sb.w));
-    use4 = smax - N4 > lam * (224.0 / 225.0);
-    if (sb.y == smax) { ch = 1u; }
-    if (sb.z == smax) { ch = 2u; }
-    if (sb.w == smax) { ch = 3u; }
-    vec4 ohc = mix(vec4(0.0), vec4(1.0), equal(uvec4(ch), uvec4(0u, 1u, 2u, 3u)));
-    idx1 = dot(l3v - diag, ohc) > 0.0;
-
-    vec4 col = ch == 3u ? m3 : (ch == 2u ? m2 : (ch == 1u ? m1 : m0));
-    cmask = use4 ? vec4(1.0) - ohc : vec4(1.0);
-    vec4 v = use4 ? (lamn * axis - dot(axis, ohc) * col) * cmask + (hi - lo) * cmask * (1e-3 / 255.0) : axis;
-    v = v * inversesqrt(max(dot(v, v), 1e-12));
-    v = vec4(dot(m0, v), dot(m1, v), dot(m2, v), dot(m3, v)) * cmask;
-    float vv = dot(v, v);
-    axisF = vv > 1e-6 ? v * inversesqrt(max(vv, 1e-12)) : vec4(0.0);
-  }
-
-  // Mode-4 scalar plane: 6-bit codes at the channel's exact extremes, index
-  // map v = ⌊d·ks + os⌋. chs = 0 leaves ks = 0 for mode 6.
-  vec4 chs = vec4(1.0) - cmask;
-  float Ls = idx1 ? 3.0 : 7.0;
-  uint A0 = uint(floor(dot(lo, chs) * (63.0 / 255.0) + 0.5));
-  uint A1 = uint(floor(dot(hi, chs) * (63.0 / 255.0) + 0.5));
-  vec4 ks = vec4(0.0);
-  float os = 0.0;
-  {
-    float d0a = float((A0 << 2u) | (A0 >> 4u));
-    float d1a = float((A1 << 2u) | (A1 >> 4u));
-    float aspan = d1a - d0a;
-    if (aspan > 0.0) {
-      float sca = Ls / aspan;
-      ks = chs * sca;
-      os = (dot(p0v, chs) - d0a) * sca + 0.5;
+  if (gray) {
+    // ---------------- GRAY + opaque: mode 6, integer domain ----------------
+    // 8-bit endpoints E = 2q + p; RGB share q, alpha is 254 + p.
+    vec4 v0 = floor(r0 * 255.0 + 0.5); vec4 v1 = floor(r1 * 255.0 + 0.5);
+    vec4 v2 = floor(r2 * 255.0 + 0.5); vec4 v3 = floor(r3 * 255.0 + 0.5);
+    float vmin = floor((bmin(r0, r1, r2, r3)) * 255.0 + 0.5);
+    float vmax = floor((bmax(r0, r1, r2, r3)) * 255.0 + 0.5);
+    float e0 = vmin;
+    float e1 = vmax;
+    if (vmax - vmin <= 15.0) {
+      // Lossless (see header): even endpoints step outward while they can.
+      if (fract(e0 * 0.5) == 0.0 && e0 > 0.0 && e1 - e0 < 15.0) { e0 = e0 - 1.0; }
+      if (fract(e1 * 0.5) == 0.0 && e1 < 255.0 && e1 - e0 < 15.0) { e1 = e1 + 1.0; }
+    } else {
+      // Least squares: seed levels L = round(15·(v − vmin)/d), then the pair
+      // minimising Σ(v − (1−t)e0 − t·e1)² (t = L/15).
+      float ks = 15.0 / (vmax - vmin);
+      float os = 0.5 - vmin * ks;
+      vec4 l0 = floor(v0 * ks + os); vec4 l1 = floor(v1 * ks + os);
+      vec4 l2 = floor(v2 * ks + os); vec4 l3 = floor(v3 * ks + os);
+      float sL = fsum(l0, l1, l2, l3);
+      float sLL = dot(l0, l0) + dot(l1, l1) + dot(l2, l2) + dot(l3, l3);
+      float sv = fsum(v0, v1, v2, v3);
+      float sLv = dot(l0, v0) + dot(l1, v1) + dot(l2, v2) + dot(l3, v3);
+      float C = sLL * (1.0 / 225.0);
+      float B = sL * (1.0 / 15.0) - C;
+      float A = 16.0 - sL * (2.0 / 15.0) + C;
+      float Y = sLv * (1.0 / 15.0);
+      float X = sv - Y;
+      float det = A * C - B * B;
+      if (det > 1e-3) {
+        float f0 = clamp((C * X - B * Y) / det, 0.0, 255.0);
+        float f1 = clamp((A * Y - B * X) / det, 0.0, 255.0);
+        // Price all p-bit combinations, lanes (p0, p1) = 00 10 01 11, and the
+        // seed: squared error − Σv²·3, RGB ×3 plus alpha (254 + p vs 255).
+        vec4 p0 = vec4(0.0, 1.0, 0.0, 1.0);
+        vec4 p1 = vec4(0.0, 0.0, 1.0, 1.0);
+        vec4 c0 = 2.0 * clamp(floor((f0 - p0) * 0.5 + 0.5), vec4(0.0), vec4(127.0)) + p0;
+        vec4 c1 = 2.0 * clamp(floor((f1 - p1) * 0.5 + 0.5), vec4(0.0), vec4(127.0)) + p1;
+        vec4 pr = 3.0 * (A * c0 * c0 + 2.0 * B * c0 * c1 + C * c1 * c1 - 2.0 * (X * c0 + Y * c1))
+          + A * (1.0 - p0) + 2.0 * B * (1.0 - p0) * (1.0 - p1) + C * (1.0 - p1);
+        float n0 = 1.0 - 2.0 * fract(vmin * 0.5);
+        float n1 = 1.0 - 2.0 * fract(vmax * 0.5);
+        float seed = 3.0 * (A * vmin * vmin + 2.0 * B * vmin * vmax + C * vmax * vmax - 2.0 * (X * vmin + Y * vmax))
+          + A * n0 + 2.0 * B * n0 * n1 + C * n1;
+        float best = min(min(pr.x, pr.y), min(pr.z, pr.w));
+        if (best < seed) {
+          e0 = (pr.x == best ? c0.x : (pr.y == best ? c0.y : (pr.z == best ? c0.z : c0.w)));
+          e1 = (pr.x == best ? c1.x : (pr.y == best ? c1.y : (pr.z == best ? c1.z : c1.w)));
+        }
+      }
     }
-    // Anchor rule up front: pixel 0 (the d-space origin) indexes at ⌊os⌋.
-    if (floor(os) >= (Ls + 1.0) * 0.5) {
-      uint t = A0; A0 = A1; A1 = t;
-      ks = -ks;
-      os = Ls + 1.0 - os;
+    // Index map, mirrored up front if texel 0 (v0.w) lands in the upper half.
+    float k1 = (e1 != e0 ? 15.0 / (e1 - e0) : 0.0);
+    float k0 = 0.5 - e0 * k1;
+    if (v0.w * k1 + k0 >= 8.0) {
+      float t = e0; e0 = e1; e1 = t;
+      k0 = 16.0 - k0;
+      k1 = -k1;
     }
-  }
-
-  // ONE extents pass along the fit axis: projections kept for the colour
-  // indices, scalar-plane indices ride along as float nibble fields.
-  float tMin = 1e30;
-  float tMax = -1e30;
-  float ga = 0.0;
-  float gb = 0.0;
-  float gc = 0.0;
-  float w3 = 1.0;
-  for (int k = 0; k < 16; k++) {
-    float t = dot(gPixels[k], axisF);
-    gT[k] = t;
-    tMin = min(tMin, t);
-    tMax = max(tMax, t);
-    float v = clamp(floor(dot(gPixels[k], ks) + os), 0.0, Ls);
-    if (k == 0) { v = min(v, floor(Ls * 0.5)); }
-    if (k < 6) { ga = ga + v * w3; } else if (k < 12) { gb = gb + v * w3; } else { gc = gc + v * w3; }
-    w3 = (k == 5 || k == 11) ? 1.0 : w3 * 16.0;
-  }
-  float tm = dot(md, axisF);
-  vec4 mean = p0v + md;
-  vec4 seedLo = clamp(mean + (tMin - tm) * axisF, vec4(0.0), vec4(255.0));
-  vec4 seedHi = clamp(mean + (tMax - tm) * axisF, vec4(0.0), vec4(255.0));
-
-  // Endpoint codes, one quantiser for both modes: mode 6 = 7-bit + p-bit,
-  // mode 4 colour = 5-bit.
-  float sc = use4 ? 31.0 / 255.0 : 0.5;
-  float cmax = use4 ? 31.0 : 127.0;
-  vec4 y0 = seedLo * sc;
-  vec4 y1 = seedHi * sc;
-  vec4 r0 = min(floor(y0 + 0.5), vec4(cmax));
-  vec4 r1 = min(floor(y1 + 0.5), vec4(cmax));
-  vec4 f0 = min(floor(y0), vec4(cmax));
-  vec4 f1 = min(floor(y1), vec4(cmax));
-  vec4 e0r = r0 - y0;
-  vec4 e0f = f0 + 0.5 - y0;
-  vec4 e1r = r1 - y1;
-  vec4 e1f = f1 + 0.5 - y1;
-  bool pp0 = !use4 && dot(e0f, e0f) < dot(e0r, e0r);
-  bool pp1 = !use4 && dot(e1f, e1f) < dot(e1r, e1r);
-  vec4 g0 = pp0 ? f0 : r0;
-  vec4 g1 = pp1 ? f1 : r1;
-  uvec4 q0c = uvec4(g0);
-  uvec4 q1c = uvec4(g1);
-  uint P0 = uint(pp0);
-  uint P1 = uint(pp1);
-  // Decoded 8-bit endpoints: mode 6 2q + p, mode 4 q << 3 | q >> 2.
-  vec4 d0 = use4 ? g0 * 8.0 + floor(g0 * 0.25) : g0 * 2.0 + float(P0);
-  vec4 d1 = use4 ? g1 * 8.0 + floor(g1 * 0.25) : g1 * 2.0 + float(P1);
-  float Lc = use4 ? (idx1 ? 7.0 : 3.0) : 15.0;
-
-  float tau0 = dot(d0 - p0v, axisF);
-  float tau1 = dot(d1 - p0v, axisF);
-  float span = tau1 - tau0;
-  float kc = 0.0;
-  float oc = 0.0;
-  if (abs(span) > 0.25) {
-    kc = Lc / span;
-    oc = 0.5 - tau0 * kc;
-  }
-  // Anchor rule up front (pixel 0 projects to t = 0, index ⌊oc⌋).
-  if (min(floor(oc), Lc) >= (Lc + 1.0) * 0.5) {
-    uvec4 tq = q0c; q0c = q1c; q1c = tq;
-    uint tp = P0; P0 = P1; P1 = tp;
-    oc = 0.5 + tau1 * kc;
-    kc = -kc;
-  }
-  float fa = 0.0;
-  float fb = 0.0;
-  float fc = 0.0;
-  float w = 1.0;
-  for (int k = 0; k < 16; k++) {
-    float sg = clamp(floor(gT[k] * kc + oc), 0.0, Lc);
-    if (k == 0) { sg = min(sg, floor(Lc * 0.5)); }
-    if (k < 6) { fa = fa + sg * w; } else if (k < 12) { fb = fb + sg * w; } else { fc = fc + sg * w; }
-    w = (k == 5 || k == 11) ? 1.0 : w * 16.0;
-  }
-  uint ub = uint(fb);
-  uint ilo = uint(fa) | (ub << 24u);
-  uint ihi = (ub >> 8u) | (uint(fc) << 16u);
-
-  if (!use4) {
-    outColor = uvec4(
-      0x40u | (q0c.x << 7u) | (q1c.x << 14u) | (q0c.y << 21u) | (q1c.y << 28u),
-      (q1c.y >> 4u) | (q0c.z << 3u) | (q1c.z << 10u) | (q0c.w << 17u) | (q1c.w << 24u) | (P0 << 31u),
-      P1 | ((ilo & 0x7u) << 1u) | (ilo & 0xFFFFFFF0u),
-      ihi
-    );
+    vec4 i0 = clamp(floor(v0 * k1 + k0), vec4(0.0), vec4(15.0, 15.0, 15.0, 7.0));
+    vec4 i1 = clamp(floor(v1 * k1 + k0), vec4(0.0), vec4(15.0));
+    vec4 i2 = clamp(floor(v2 * k1 + k0), vec4(0.0), vec4(15.0));
+    vec4 i3 = clamp(floor(v3 * k1 + k0), vec4(0.0), vec4(15.0));
+    uvec4 rows = pack_rows(i0, i1, i2, i3, 16.0);
+    uint u0 = uint(e0); uint u1 = uint(e1);
+    uint q0 = u0 >> 1u; uint q1 = u1 >> 1u;
+    uint ilo = rows.x | (rows.y << 16u);
+    w0 = 0x40u | (q0 << 7u) | (q1 << 14u) | (q0 << 21u) | (q1 << 28u);
+    w1 = (q1 >> 4u) | (q0 << 3u) | (q1 << 10u) | (127u << 17u) | (127u << 24u) | (u0 << 31u);
+    w2 = (u1 & 1u) | ((ilo & 7u) << 1u) | (ilo & 0xFFFFFFF0u);
+    w3 = rows.z | (rows.w << 16u);
   } else {
-    uint vb = uint(gb);
-    uint slo = uint(ga) | (vb << 24u);
-    uint shi = (vb >> 8u) | (uint(gc) << 16u);
-    uint c2 = compact2(idx1 ? slo : ilo) | (compact2(idx1 ? shi : ihi) << 16u);
-    uint iA = compact3(idx1 ? ilo : slo);
-    uint iB = compact3(idx1 ? ihi : shi);
-    uint R0 = ch == 0u ? q0c.w : q0c.x;
-    uint G0 = ch == 1u ? q0c.w : q0c.y;
-    uint B0 = ch == 2u ? q0c.w : q0c.z;
-    uint R1 = ch == 0u ? q1c.w : q1c.x;
-    uint G1 = ch == 1u ? q1c.w : q1c.y;
-    uint B1 = ch == 2u ? q1c.w : q1c.z;
-    uint rot = (ch + 1u) & 3u;
-    uint field2 = (c2 & 1u) | ((c2 >> 2u) << 1u);
-    uint fLo = (iA & 3u) | ((iA >> 3u) << 2u) | (iB << 23u);
-    uint fHi = iB >> 9u;
-    outColor = uvec4(
-      0x10u | (rot << 5u) | (uint(idx1) << 7u) | (R0 << 8u) | (R1 << 13u) | (G0 << 18u) | (G1 << 23u) | (B0 << 28u),
-      (B0 >> 4u) | (B1 << 1u) | (A0 << 6u) | (A1 << 12u) | ((field2 & 0x3FFFu) << 18u),
-      (field2 >> 14u) | (fLo << 17u),
-      (fLo >> 15u) | (fHi << 17u)
-    );
+    // ---------------- Colour: mode 6 or mode 4 ----------------
+    // Deviations from the mean, ×16.
+    vec4 m = vec4(bsum(r0, r1, r2, r3), bsum(g0, g1, g2, g3), bsum(b0, b1, b2, b3), bsum(a0, a1, a2, a3));
+    vec4 dr0 = r0 * 16.0 - m.x; vec4 dr1 = r1 * 16.0 - m.x; vec4 dr2 = r2 * 16.0 - m.x; vec4 dr3 = r3 * 16.0 - m.x;
+    vec4 dg0 = g0 * 16.0 - m.y; vec4 dg1 = g1 * 16.0 - m.y; vec4 dg2 = g2 * 16.0 - m.y; vec4 dg3 = g3 * 16.0 - m.y;
+    vec4 db0 = b0 * 16.0 - m.z; vec4 db1 = b1 * 16.0 - m.z; vec4 db2 = b2 * 16.0 - m.z; vec4 db3 = b3 * 16.0 - m.z;
+    vec4 da0 = a0 * 16.0 - m.w; vec4 da1 = a1 * 16.0 - m.w; vec4 da2 = a2 * 16.0 - m.w; vec4 da3 = a3 * 16.0 - m.w;
+    // Covariance.
+    float vrr = (dot(dr0, dr0) + dot(dr1, dr1)) + (dot(dr2, dr2) + dot(dr3, dr3));
+    float vgg = (dot(dg0, dg0) + dot(dg1, dg1)) + (dot(dg2, dg2) + dot(dg3, dg3));
+    float vbb = (dot(db0, db0) + dot(db1, db1)) + (dot(db2, db2) + dot(db3, db3));
+    float vaa = (dot(da0, da0) + dot(da1, da1)) + (dot(da2, da2) + dot(da3, da3));
+    float vrg = (dot(dr0, dg0) + dot(dr1, dg1)) + (dot(dr2, dg2) + dot(dr3, dg3));
+    float vba = (dot(db0, da0) + dot(db1, da1)) + (dot(db2, da2) + dot(db3, da3));
+    float vrb = (dot(dr0, db0) + dot(dr1, db1)) + (dot(dr2, db2) + dot(dr3, db3));
+    float vga = (dot(dg0, da0) + dot(dg1, da1)) + (dot(dg2, da2) + dot(dg3, da3));
+    float vra = (dot(dr0, da0) + dot(dr1, da1)) + (dot(dr2, da2) + dot(dr3, da3));
+    float vgb = (dot(dg0, db0) + dot(dg1, db1)) + (dot(dg2, db2) + dot(dg3, db3));
+    float nr = 1.0 / max(max(max(vrr, vgg), max(vbb, vaa)), 1e-3);
+    // C as its diagonal D and the off-diagonal pairs A = (rg, ba),
+    // B = (rb, ga), C = (ra, gb), so that C·v is
+    // D·v + A.xxyy·v.yxwz + B.xyxy·v.zwxy + C.xyyx·v.wzyx.
+    vec4 D = vec4(vrr, vgg, vbb, vaa) * nr;
+    vec2 A = vec2(vrg, vba) * nr;
+    vec2 B = vec2(vrb, vga) * nr;
+    vec2 C = vec2(vra, vgb) * nr;
+    // Diagonal of its square.
+    vec4 D2 = (D * D + A.xxyy * A.xxyy) + (B.xyxy * B.xyxy + C.xyyx * C.xyyx);
+    // Plane decision (see header): lam = variance on the best single line,
+    // lc[c] = on the best line with channel c removed.
+    float T = D.x + D.y + D.z + D.w;
+    float S = D2.x + D2.y + D2.z + D2.w;
+    float lam = 0.5 * (T + sqrt(max(2.0 * S - T * T, 0.0)));
+    vec4 Tc = vec4(T) - D;
+    vec4 Sc = (vec4(S) - 2.0 * D2) + D * D;
+    vec4 lc = 0.5 * (Tc + sqrt(max(2.0 * Sc - Tc * Tc, vec4(0.0))));
+    vec4 ex = max(lc, D) * 0.982 + min(lc, D) * 0.9375;
+    float em = max(max(ex.x, ex.y), max(ex.z, ex.w));
+    bool dual = em - (opaque ? 0.15 : 0.45) * nr > lam * (224.0 / 225.0);
+    uint ch = (ex.y == em ? 1u : 0u);
+    ch = (ex.z == em ? 2u : ch);
+    ch = (ex.w == em ? 3u : ch);
+    // one = one-hot mask of the split channel, 0 for a single plane.
+    vec4 one = mix(vec4(0.0), vec4(1.0), bvec4(vec4(bvec4(dual)) * vec4(equal(uvec4(ch), uvec4(0u, 1u, 2u, 3u)))));
+    vec4 rest = vec4(1.0) - one;
+    // Axis of the remaining channels: their largest covariance column, then
+    // one power step. Both are rescaled by that channel's variance, which
+    // keeps a faint line next to a dominant split channel in f16's range.
+    vec4 Dr = D * rest;
+    float e = max(max(Dr.x, Dr.y), max(Dr.z, Dr.w));
+    bvec4 j = equal(Dr, vec4(e));
+    float re = 1.0 / max(e, 1e-4);
+    vec4 v = (j.x ? vec4(D.x, A.x, B.x, C.x) : (j.y ? vec4(A.x, D.y, C.y, B.y) : (j.z ? vec4(B.x, C.y, D.z, A.y) : vec4(C.x, B.y, A.y, D.w)))) * rest * re;
+    v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
+    vec4 ax = v * inversesqrt(max(dot(v, v), 6.2e-5));
+    // Plane coordinates (t = first plane, s = split channel), then the refit.
+    vec4 t0 = (dr0 * ax.x + dg0 * ax.y) + (db0 * ax.z + da0 * ax.w);
+    vec4 t1 = (dr1 * ax.x + dg1 * ax.y) + (db1 * ax.z + da1 * ax.w);
+    vec4 t2 = (dr2 * ax.x + dg2 * ax.y) + (db2 * ax.z + da2 * ax.w);
+    vec4 t3 = (dr3 * ax.x + dg3 * ax.y) + (db3 * ax.z + da3 * ax.w);
+    vec4 s0 = (dr0 * one.x + dg0 * one.y) + (db0 * one.z + da0 * one.w);
+    vec4 s1 = (dr1 * one.x + dg1 * one.y) + (db1 * one.z + da1 * one.w);
+    vec4 s2 = (dr2 * one.x + dg2 * one.y) + (db2 * one.z + da2 * one.w);
+    vec4 s3 = (dr3 * one.x + dg3 * one.y) + (db3 * one.z + da3 * one.w);
+    // idx1: the 3-bit index set goes to the line, the 2-bit set to the split
+    // channel. (Single plane: 16 levels, s is unused.)
+    bool idx1 = dot(lc - D, one) > 0.0;
+    float Lt = (dual ? (idx1 ? 7.0 : 3.0) : 15.0);
+    float Ls = (idx1 ? 3.0 : 7.0);
+    vec2 et = refit(t0, t1, t2, t3, bmin(t0, t1, t2, t3), bmax(t0, t1, t2, t3), Lt);
+    float smin = bmin(s0, s1, s2, s3);
+    float smax = bmax(s0, s1, s2, s3);
+    vec2 es = vec2(smin, smax) + (smax - smin) * vec2(0.02, -0.02);
+    // End points in [0, 255], quantised one after the other (see header).
+    vec4 mv = m * (255.0 / 16.0);
+    vec4 axv = ax * (255.0 / 16.0);
+    vec4 onv = one * (255.0 / 16.0);
+    vec4 x0 = clamp(mv + et.x * axv + es.x * onv, vec4(0.0), vec4(255.0));
+    Quant q0 = quant(x0, dual, one);
+    vec4 x1 = clamp(mv + et.y * axv + es.y * onv - (q0.lev - x0) * 0.3, vec4(0.0), vec4(255.0));
+    Quant q1 = quant(x1, dual, one);
+    // Index maps from the stored coordinates, i = round(saturate(t·k + o)·L),
+    // using the decoded end points' positions on the axis.
+    vec4 e0 = (q0.lev - mv) * (16.0 / 255.0);
+    vec4 de = (q1.lev - q0.lev) * (16.0 / 255.0);
+    float dt = dot(de, ax);
+    float ds = dot(de, one);
+    float kt = (abs(dt) > 0.03 ? 1.0 / dt : 0.0);
+    float ks = (abs(ds) > 0.03 ? 1.0 / ds : 0.0);
+    float ot = -dot(e0, ax) * kt;
+    float os = -dot(e0, one) * ks;
+    // Anchor rule: mirror a plane whose texel 0 (t0.w) lands in the upper half.
+    bool ft = t0.w * kt + ot >= 0.5;
+    bool fs = s0.w * ks + os >= 0.5;
+    kt = (ft ? -kt : kt); ot = (ft ? 1.0 - ot : ot);
+    ks = (fs ? -ks : ks); os = (fs ? 1.0 - os : os);
+    bvec4 sw = bvec4(mix(vec4(ft), vec4(fs), greaterThan(one, vec4(0.5))));
+    uvec4 I0 = uvec4(mix(q0.code, q1.code, sw));
+    uvec4 I1 = uvec4(mix(q1.code, q0.code, sw));
+    // (min on the anchor: a tie or rounding noise can still reach the half.)
+    vec4 i0 = min(floor(clamp(t0 * kt + ot, 0.0, 1.0) * Lt + 0.5), vec4(Lt, Lt, Lt, floor(Lt * 0.5)));
+    vec4 i1 = floor(clamp(t1 * kt + ot, 0.0, 1.0) * Lt + 0.5);
+    vec4 i2 = floor(clamp(t2 * kt + ot, 0.0, 1.0) * Lt + 0.5);
+    vec4 i3 = floor(clamp(t3 * kt + ot, 0.0, 1.0) * Lt + 0.5);
+    vec4 j0 = min(floor(clamp(s0 * ks + os, 0.0, 1.0) * Ls + 0.5), vec4(Ls, Ls, Ls, floor(Ls * 0.5)));
+    vec4 j1 = floor(clamp(s1 * ks + os, 0.0, 1.0) * Ls + 0.5);
+    vec4 j2 = floor(clamp(s2 * ks + os, 0.0, 1.0) * Ls + 0.5);
+    vec4 j3 = floor(clamp(s3 * ks + os, 0.0, 1.0) * Ls + 0.5);
+    uvec4 rt = pack_rows(i0, i1, i2, i3, Lt + 1.0);
+    uvec4 rs = pack_rows(j0, j1, j2, j3, Ls + 1.0);
+    if (dual) {
+      // Mode 4. 2-bit field ← the split channel (idx1) or the line; 3-bit
+      // field ← the other. Both drop the anchor's MSB: 31 and 47 bits.
+      uvec4 r2 = (idx1 ? rs : rt);
+      uvec4 r3 = (idx1 ? rt : rs);
+      uint c2 = r2.x | (r2.y << 8u) | (r2.z << 16u) | (r2.w << 24u);
+      uint f2 = (c2 & 1u) | ((c2 >> 2u) << 1u);
+      uint ia = r3.x | (r3.y << 12u);
+      uint ib = r3.z | (r3.w << 12u);
+      uint f3 = (ia & 3u) | ((ia >> 3u) << 2u) | (ib << 23u);
+      // Rotated-space RGB: position ch carries the original alpha.
+      uint R0 = (ch == 0u ? I0.w : I0.x); uint R1 = (ch == 0u ? I1.w : I1.x);
+      uint G0 = (ch == 1u ? I0.w : I0.y); uint G1 = (ch == 1u ? I1.w : I1.y);
+      uint B0 = (ch == 2u ? I0.w : I0.z); uint B1 = (ch == 2u ? I1.w : I1.z);
+      uint A0 = (ch == 0u ? I0.x : (ch == 1u ? I0.y : (ch == 2u ? I0.z : I0.w)));
+      uint A1 = (ch == 0u ? I1.x : (ch == 1u ? I1.y : (ch == 2u ? I1.z : I1.w)));
+      w0 = 0x10u | (((ch + 1u) & 3u) << 5u) | ((idx1 ? 1u : 0u) << 7u) | (R0 << 8u) | (R1 << 13u) | (G0 << 18u) | (G1 << 23u) | (B0 << 28u);
+      w1 = (B0 >> 4u) | (B1 << 1u) | (A0 << 6u) | (A1 << 12u) | ((f2 & 0x3FFFu) << 18u);
+      w2 = (f2 >> 14u) | (f3 << 17u);
+      w3 = (f3 >> 15u) | ((ib >> 9u) << 17u);
+    } else {
+      // Mode 6.
+      uint P0 = uint((ft ? q1.p : q0.p));
+      uint P1 = uint((ft ? q0.p : q1.p));
+      uint ilo = rt.x | (rt.y << 16u);
+      w0 = 0x40u | (I0.x << 7u) | (I1.x << 14u) | (I0.y << 21u) | (I1.y << 28u);
+      w1 = (I1.y >> 4u) | (I0.z << 3u) | (I1.z << 10u) | (I0.w << 17u) | (I1.w << 24u) | (P0 << 31u);
+      w2 = P1 | ((ilo & 7u) << 1u) | (ilo & 0xFFFFFFF0u);
+      w3 = rt.z | (rt.w << 16u);
+    }
   }
+
+  outColor = uvec4(w0, w1, w2, w3);
 }

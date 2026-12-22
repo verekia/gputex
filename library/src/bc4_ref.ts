@@ -23,12 +23,15 @@
 // from the hard 0/1 rails. The decoder handles both modes so it can
 // round-trip externally-encoded blocks.
 //
-// Numeric precision: all arithmetic happens in normalized [0, 1] f32 so
-// the reference matches the WGSL port bit-for-bit. Real hardware does
-// integer-domain interpolation which can differ from f32 by ~1 LSB per
+// This encoder is an independent yardstick for the shaders (bc4*.wgsl,
+// bc5*.wgsl), not a mirror of them: they fit once from a different seed. The
+// decoder is what the tests measure both with.
+//
+// Numeric precision: all arithmetic happens in normalized [0, 1]. Real
+// hardware does integer-domain interpolation which can differ by ~1 LSB per
 // interpolated palette entry; we accept that delta in tests.
 //
-// Algorithm (per Stage 2 of the plan):
+// Algorithm:
 //   1. Initial endpoints: red0 = max(values), red1 = min(values).
 //   2. Build the 8-entry palette, assign each texel its nearest entry.
 //   3. Refinement pass: with the chosen indices, solve the 2×2 normal

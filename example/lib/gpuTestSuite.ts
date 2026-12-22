@@ -114,79 +114,62 @@ export type ProgressFn = (message: string) => void
 // cross-GPU float jitter passes. `null` = record only.
 // ---------------------------------------------------------------------------
 const PSNR_THRESHOLDS: Record<string, number | null> = {
-  // `${format}:${image}` — measured on the committed test images (2026-07,
-  // Apple/metal-3, mode-6-only BC7 with the 8-step power iteration) minus
-  // ~0.15 dB. bc5 rows re-pinned 2026-09 for the inset-seed kernel (inset
-  // pass-1 partition + regression refit + offset round, lossless spans ≤ 7):
-  // measured normal 53.39, rock-normal 1k/2k/4k 46.68/45.23/44.09, wood-
-  // normal 1k/2k/4k 48.46/49.38/47.98 (min f16/f32) — +0.18..0.30 dB over
-  // the CPU reference on every ref-gated row. BC7 colour rows re-pinned
-  // 2026-09 for the always-on mode 6 / mode 4 kernel (per-block covariance
-  // decision): measured color 35.99, alpha 46.21, packed-256/512/1024/2048/
-  // 4096 37.34/39.58/41.87/46.48/50.40, rock-color-1k/2k/4k 40.52/40.55/
-  // 40.41, wood-color-1k/2k/4k 50.16/50.72/51.81 (min f16/f32) — +2..8 dB
-  // over the mode-6 exhaustive CPU reference on decorrelated content;
-  // the gray rows take the unchanged gray tail. Unlisted rows and the
-  // `:normal` colour-format cross-card entries are record-only.
-  // BC1 rows re-pinned 2026-09 (solid-colour path for near-flat blocks +
-  // moment-form refit passes): measured color 29.32, rock-ao 41.63, rock-
-  // displacement 45.85, wood-roughness 40.64, wood-displacement 43.36 (min
-  // f16/f32).
-  'bc1:color': 29.17,
-  'bc5:normal': 53.2,
-  'bc7:color': 35.84,
-  // ASTC colour rows re-pinned 2026-09 for the opaque CEM 8 bit budgets
-  // (QUANT_192 endpoints + 4-bit weights on wide blocks): measured
-  // 32.03 / 37.83 / 38.16 / 50.88 (color / packed / rock / wood, min
-  // f16/f32), up from 31.97 / 37.59 / 37.52 / 49.60.
-  'astc:color': 31.88,
-  // 1024² committed alpha card: bc7 46.21/46.23 f16/f32 (2026-09, mode 4
-  // splits the independent alpha into its own plane), astc 37.28/37.27
-  // (2026-07) — both above the exhaustive reference on this content.
-  'bc7:alpha': 46.06,
-  'astc:alpha': 37.1,
+  // `${format}:${image}` — the lower of the f16 and f32 results on the
+  // committed test images, minus ~0.15 dB. Re-pinned 2026-12 for the new
+  // kernels, measured by running this suite on Dawn over Mesa's software
+  // rasteriser (llvmpipe). Older kernels measured there within 0.03 dB of
+  // their Apple numbers. No pin is below the one of the kernels before.
+  // The `:alpha` rows are measured on Apple instead: this suite reads images
+  // through a 2D canvas, whose premultiply round trip changes 58% of that
+  // card's pixels, so pins taken from the raw PNG pixels are ~2.5 dB too high. ETC2 keeps the kernel, and the pins, it had before.
+  // `:normal` rows of the colour formats are record-only.
+  'bc1:color': 29.2,
+  'bc5:normal': 53.25,
+  'bc7:color': 36.15,
+  'astc:color': 36,
+  // 1024² committed alpha card: independent alpha, so mostly two-plane blocks
+  // (BC7 mode 4, ASTC dual plane).
+  'bc7:alpha': 46.75,
+  'astc:alpha': 45.25,
   'bc1:normal': null,
   'bc7:normal': null,
   'astc:normal': null,
-  // Real textures (2026-07 baselines, min over f16/f32, minus ~0.15 dB).
-  'bc7:packed-256': 37.18,
-  'bc7:packed-512': 39.43,
-  'bc1:packed-1024': 34.75,
-  'bc7:packed-1024': 41.71,
-  'astc:packed-1024': 37.68,
-  'bc7:packed-2048': 46.32,
-  'bc7:packed-4096': 50.25,
-  'bc1:rock-color-1k': 33.9,
-  'bc7:rock-color-1k': 40.36,
-  'astc:rock-color-1k': 38.0,
+  // Real textures.
+  'bc7:packed-256': 37.7,
+  'bc7:packed-512': 39.9,
+  'bc1:packed-1024': 34.95,
+  'bc7:packed-1024': 42.1,
+  'astc:packed-1024': 41.65,
+  'bc7:packed-2048': 46.4,
+  'bc7:packed-4096': 50.3,
+  'bc1:rock-color-1k': 34,
+  'bc7:rock-color-1k': 40.65,
+  'astc:rock-color-1k': 40,
   'bc5:rock-normal-1k': 46.5,
-  'bc1:rock-roughness-1k': 39.1,
+  'bc1:rock-roughness-1k': 39.3,
   'bc1:rock-ao-1k': 41.48,
-  'bc1:rock-displacement-1k': 45.7,
-  // BC7 on exact-grayscale maps — re-pinned 2026-09 for the integer gray
-  // tail (lossless for spans ≤ 15 with odd endpoints so alpha stays 255,
-  // alpha-aware scalar LSQ refit above): measured 52.42 / 55.68 / 65.16 /
-  // 53.78 / 58.69 (min f16/f32), up from 51.62 / 53.63 / 56.68 / 52.10 /
-  // 55.09; displacement now beats the exhaustive mode-6 reference.
-  'bc7:rock-roughness-1k': 52.25,
+  'bc1:rock-displacement-1k': 46,
+  // BC7 on exact-grayscale maps: an integer gray tail (lossless for spans
+  // ≤ 15 with odd endpoints so alpha stays 255, alpha-aware scalar least
+  // squares above). Displacement beats the exhaustive mode-6 reference.
+  'bc7:rock-roughness-1k': 52.3,
   'bc7:rock-ao-1k': 55.5,
-  'bc7:rock-displacement-1k': 65.0,
-  'bc7:wood-roughness-1k': 53.6,
-  'bc7:wood-displacement-1k': 58.5,
-  // ASTC luminance path (CEM 0, 5-bit weights) on exact-grayscale maps —
-  // measured 59.73 / 62.45 / 70.59 / 60.04 / 65.27 (2026-07, f16 ≡ f32).
-  'astc:rock-roughness-1k': 59.55,
+  'bc7:rock-displacement-1k': 65,
+  'bc7:wood-roughness-1k': 53.65,
+  'bc7:wood-displacement-1k': 58.55,
+  // ASTC luminance path (CEM 0, 5-bit weights) on exact-grayscale maps.
+  'astc:rock-roughness-1k': 59.6,
   'astc:rock-ao-1k': 62.3,
-  'astc:rock-displacement-1k': 70.4,
-  'astc:wood-roughness-1k': 59.85,
+  'astc:rock-displacement-1k': 70.45,
+  'astc:wood-roughness-1k': 59.9,
   'astc:wood-displacement-1k': 65.1,
-  'bc7:rock-color-2k': 40.4,
+  'bc7:rock-color-2k': 40.6,
   'bc5:rock-normal-2k': 45.05,
-  'bc7:rock-color-4k': 40.26,
-  'bc5:rock-normal-4k': 43.9,
-  'bc1:wood-color-1k': 41.9,
-  'bc7:wood-color-1k': 50.0,
-  'astc:wood-color-1k': 50.7,
+  'bc7:rock-color-4k': 40.4,
+  'bc5:rock-normal-4k': 43.95,
+  'bc1:wood-color-1k': 42.55,
+  'bc7:wood-color-1k': 50.05,
+  'astc:wood-color-1k': 51.15,
   // ETC2 (observed minus ~0.15 dB). The 2026-09 speed rewrite (gather
   // loads, register-resident lumas, gray-only dual-flip scoring) is ~1.7×
   // faster and moved rock-color-1k up 33.79 → 33.86 (κ flip preselect);
@@ -201,34 +184,33 @@ const PSNR_THRESHOLDS: Record<string, number | null> = {
   'etc2:rock-roughness-1k': 39.99,
   'etc2:wood-color-1k': 39.06,
   'bc5:wood-normal-1k': 48.3,
-  'bc1:wood-roughness-1k': 40.49,
-  'bc1:wood-displacement-1k': 43.21,
-  'bc7:wood-color-2k': 50.57,
-  'bc5:wood-normal-2k': 49.2,
-  'bc7:wood-color-4k': 51.66,
+  'bc1:wood-roughness-1k': 41.1,
+  'bc1:wood-displacement-1k': 43.8,
+  'bc7:wood-color-2k': 50.65,
+  'bc5:wood-normal-2k': 49.25,
+  'bc7:wood-color-4k': 51.8,
   'bc5:wood-normal-4k': 47.8,
-  // Single-channel formats (2026-11, observed minus ~0.15 dB), on the R
-  // channel of each image. BC4 is the single-channel half of the BC5
-  // kernel; EAC R11 matches its CPU mirror byte for byte, so its pins are
-  // the mirror's numbers. EAC trails BC4 on 8-bit sources between spans of
-  // 6 and 20 levels (coarser palettes there, and its multiplier ≥ 1 grid
-  // sits up to half a level off the 8-bit grid) and leads on wide spans.
+  // Single-channel formats, on the R channel of each image. BC4 is the
+  // single-channel half of the BC5 kernel; EAC R11 matches its CPU mirror
+  // byte for byte, so its pins are the mirror's numbers. EAC trails BC4 on
+  // most 8-bit sources: its palettes are coarser on mid-size spans, and its
+  // multiplier ≥ 1 grid sits up to half a level off the 8-bit grid.
   'bc4:color': 41.05,
   'bc4:packed-1024': 48.05,
   'bc4:rock-roughness-1k': 46.75,
   'bc4:rock-ao-1k': 49.55,
-  'bc4:rock-displacement-1k': 58.95,
+  'bc4:rock-displacement-1k': 59,
   'bc4:rock-displacement-4k': 70.25,
   'bc4:wood-roughness-1k': 47.95,
   'bc4:wood-displacement-1k': 52.9,
-  'eac:color': 39.95,
-  'eac:packed-1024': 47.75,
-  'eac:rock-roughness-1k': 45.85,
-  'eac:rock-ao-1k': 48.5,
-  'eac:rock-displacement-1k': 55.55,
-  'eac:rock-displacement-4k': 64.65,
+  'eac:color': 40.45,
+  'eac:packed-1024': 47.85,
+  'eac:rock-roughness-1k': 45.95,
+  'eac:rock-ao-1k': 48.6,
+  'eac:rock-displacement-1k': 55.75,
+  'eac:rock-displacement-4k': 65.1,
   'eac:wood-roughness-1k': 47.75,
-  'eac:wood-displacement-1k': 51.2,
+  'eac:wood-displacement-1k': 51.5,
 }
 
 // Worst-EASY-block gate: over blocks that the CPU reference encodes
@@ -247,9 +229,13 @@ const EXCESS_LIMITS: Record<string, number | null> = {
   'bc5:normal': 0.05,
   'bc7:color': 0.12,
   'astc:color': 0.15,
-  // 1024² alpha card: observed easy-block excess 0.014 / 0.052.
+  // 1024² alpha card: observed easy-block excess 0.033 / 0.465. The ASTC
+  // reference tries every dual-plane layout; the kernel prices one, and a few
+  // blocks that are easy with the right one take another. A few of those are
+  // worse than with the single-plane kernel before it; the card as a whole
+  // gains 8 dB.
   'bc7:alpha': 0.05,
-  'astc:alpha': 0.15,
+  'astc:alpha': 0.55,
   // Real textures (observed 0.001–0.06).
   'bc7:packed-256': 0.05,
   'bc7:packed-512': 0.1,
@@ -630,10 +616,8 @@ export async function runSuite(
     // couple of dB of the CPU reference — a padding bug (reading the zeroed
     // padding strip, mis-clamped coordinates) craters this by far more than
     // the encoder's normal gap to the reference. ETC2 gates against its
-    // 'fast' mirror instead of 'high': the fast path no longer emits planar,
-    // so on smooth content the fast-vs-high gap alone can exceed the bug
-    // threshold — and the mirror comparison is the stronger contract anyway
-    // (the GPU pipeline matches it decision for decision, up to float ties).
+    // 'fast' mirror instead of 'high': the GPU pipeline matches it decision
+    // for decision up to float ties, which is the stronger contract.
     onProgress(`Correctness: ${format} odd-size padding vs CPU reference`)
     const oddImg = format === 'bc5' ? normalOdd : colorOdd
     const gpuOdd = await enc.encodeToBytes(oddImg)

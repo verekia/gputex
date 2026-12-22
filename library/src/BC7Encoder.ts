@@ -9,10 +9,10 @@
 //     sets: decorrelated data (normal maps, channel-packed atlases, noisy
 //     photo chroma, independent alpha) where any single 4-D line fails.
 // The choice is made from the block's covariance before encoding and both
-// modes share the same per-pixel passes, so mixing them costs no extra GPU
-// time (×0.98 geomean vs the former mode-6-only kernel on the /eval
-// corpus, MSE −33% geomean). Always on — there is no quality toggle. See
-// the header of bc7_fast_f16.wgsl for the design and the measurements.
+// modes run the same per-pixel passes (one least-squares fit), so
+// mixing them costs no extra GPU time. Always on — there is no quality
+// toggle. See the header of bc7_fast_f16.wgsl for the design and the
+// measurements.
 //
 // Algorithm lives in `bc7_fast_f16.wgsl` (f16) and `bc7.wgsl` (f32
 // fallback); CPU reference + tests are in `bc7_ref.ts` and its test file.

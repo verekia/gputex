@@ -59,10 +59,11 @@ export async function compressTexture(
   const { levels, fallbackBitmap, ...rest } = await compressTextureToBytes(source, options)
   const texture =
     fallbackBitmap !== null
-      ? // Single-channel data is linear on every path, the uncompressed one included.
+      ? // Normals and single-channel data are linear on every path, the
+        // uncompressed one included.
         wrapUncompressed(
           fallbackBitmap,
-          options.colorSpace !== 'linear' && options.hint !== 'singleChannel',
+          options.colorSpace !== 'linear' && options.hint !== 'singleChannel' && options.hint !== 'normal',
           options.flipY ?? true,
         )
       : buildCompressedTexture(levels!, rest.format!)

@@ -39,11 +39,12 @@
 // and falls back to the normal selection above otherwise. `BC1Encoder`
 // and `ETC2Encoder` also remain directly constructible.
 //
-// ASTC has no 2-channel analogue of BC5. For a normal-map hint on the
-// ASTC path, the caller has to pre-swizzle (nx, ny) into (R, R, R, G)
-// and apply a (R, W, 0, 0) view swizzle in the shader. We surface this
-// via `astcNormalRemap: true` so the caller can apply the swizzle
-// instead of silently producing a desaturated-looking normal map.
+// ASTC has no 2-channel analogue of BC5, so a normal-map hint on the ASTC
+// path compresses the image as plain RGB: shaders read X and Y from .rg, as
+// with BC5. Nothing here swizzles. `astcNormalRemap: true` marks the case for
+// callers that pack (nx, ny) as (R, R, R, G) themselves; with this encoder
+// that is no gain (rock / wood normals 1K: 39.4 / 43.6 dB as they are, 39.4 /
+// 42.1 dB packed).
 
 import { ASTC4x4Encoder } from './ASTC4x4Encoder.js'
 import { BC1Encoder } from './BC1Encoder.js'
@@ -101,8 +102,8 @@ export interface FormatSelection {
   encoderClass: EncoderConstructor | null
   /**
    * True when the chosen path is ASTC *and* the intended use is 'normal'.
-   * ASTC has no 2-channel mode, so the caller must pre-swizzle the
-   * normal map and apply a matching view swizzle in the shader.
+   * ASTC has no 2-channel mode, so the texture holds the image's RGB
+   * unchanged: read X and Y from `.rg`. No swizzle is applied or needed.
    */
   astcNormalRemap: boolean
 }
@@ -113,9 +114,10 @@ export function selectFormat(
   options: SelectFormatOptions = {},
 ): FormatSelection {
   const { colorSpace = 'srgb', preferredFormat, quality = 'high' } = options
-  // Single-channel data is linear whatever the caller's colour space — it
-  // also keeps the colour-format fallback below from tagging it sRGB.
-  const srgb = colorSpace === 'srgb' && hint !== 'singleChannel'
+  // Normals and single-channel data are linear whatever the caller's colour
+  // space (whose default is sRGB): the colour formats they can fall back to
+  // must not be tagged sRGB, or the sampler would gamma-decode the vectors.
+  const srgb = colorSpace === 'srgb' && hint !== 'singleChannel' && hint !== 'normal'
   const caps = detectCapabilities(adapter)
 
   const bc1: FormatSelection = {

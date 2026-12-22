@@ -46,6 +46,8 @@ function bitsOf(block: Uint8Array): bigint {
 
 const blockMode = (block: Uint8Array): number => Number(bitsOf(block) & 0x7ffn)
 const blockCem = (block: Uint8Array): number => Number((bitsOf(block) >> 13n) & 0xfn)
+/** Dual plane only: the channel on the second weight plane. */
+const blockSplit = (block: Uint8Array): number => Number((bitsOf(block) >> 62n) & 3n)
 
 // Class-typical inputs: exact-gray opaque → CEM 0, coloured opaque → CEM 8,
 // translucent → CEM 12.
@@ -69,18 +71,34 @@ describe('ASTC 4×4 block class selection', () => {
   })
 
   it('encodes small-span coloured opaque blocks as CEM 8 with 3-bit weights + 8-bit endpoints (mode 0x053)', () => {
-    // A 4-level-wide ramp: exact endpoints beat finer weights here.
-    const block = encodeASTC4x4Block(makePixels(k => [(100 + (k & 3)) / 255, 150 / 255, (50 + (k >> 2)) / 255, 1]))
+    // An 8-level-wide line: exact endpoints beat finer weights here.
+    const block = encodeASTC4x4Block(makePixels(k => [(100 + (k & 7)) / 255, 151 / 255, (51 + (k & 7)) / 255, 1]))
     expect(blockMode(block)).toBe(_internal.BLOCK_MODE_4x4_3BIT)
     expect(blockMode(block)).toBe(0x053)
     expect(blockCem(block)).toBe(_internal.CEM_RGB_DIRECT)
   })
 
-  it('encodes translucent blocks as CEM 12 with 2-bit weights (mode 0x042)', () => {
+  it('encodes opaque blocks with an independent channel as CEM 8 dual plane (mode 0x442)', () => {
+    // R and B follow x, G follows y: no single colour line fits.
+    const block = encodeASTC4x4Block(makePixels(k => [(k & 3) / 3, (k >> 2) / 3, (k & 3) / 3, 1]))
+    expect(blockMode(block)).toBe(_internal.BLOCK_MODE_4x4_DUAL)
+    expect(blockMode(block)).toBe(0x442)
+    expect(blockCem(block)).toBe(_internal.CEM_RGB_DIRECT)
+    expect(blockSplit(block)).toBe(1)
+  })
+
+  it('encodes translucent blocks as CEM 12 with 3-bit weights + QUANT_192 (mode 0x053)', () => {
     const block = encodeASTC4x4Block(alphaPixels)
-    expect(blockMode(block)).toBe(_internal.BLOCK_MODE_4x4_2BIT)
-    expect(blockMode(block)).toBe(0x042)
+    expect(blockMode(block)).toBe(_internal.BLOCK_MODE_4x4_3BIT)
+    expect(blockMode(block)).toBe(0x053)
     expect(blockCem(block)).toBe(_internal.CEM_RGBA_DIRECT)
+  })
+
+  it('puts alpha on the second plane when it moves independently of the colour', () => {
+    const block = encodeASTC4x4Block(makePixels(k => [(k & 3) / 3, (k & 3) / 3, (k & 3) / 6, (k >> 2) / 3]))
+    expect(blockMode(block)).toBe(_internal.BLOCK_MODE_4x4_DUAL)
+    expect(blockCem(block)).toBe(_internal.CEM_RGBA_DIRECT)
+    expect(blockSplit(block)).toBe(3)
   })
 
   it('a single ±1/255 chroma deviation demotes gray → RGB', () => {
@@ -188,28 +206,33 @@ describe('ASTC 4×4 encode/decode round-trip', () => {
     expect(maxAbs(decoded, colorPixels)).toBeLessThan(0.025)
   })
 
-  it('round-trips random wide-span opaque colour blocks through both CEM 8 budgets', () => {
+  it('round-trips random opaque colour blocks through all three CEM 8 budgets', () => {
     const rand = seededRand(0xc0ffee)
     const modes = new Set<number>()
     for (let trial = 0; trial < 200; trial++) {
       const span = trial % 2 ? 0.02 : 0.6
       const base = [rand() * (1 - span), rand() * (1 - span), rand() * (1 - span)]
-      const pixels = makePixels(() => [base[0]! + rand() * span, base[1]! + rand() * span, base[2]! + rand() * span, 1])
+      // Alternate free 3-D noise (dual plane wins) with points on a line.
+      const line = trial % 4 > 1
+      const pixels = makePixels(() => {
+        const t = rand() * span
+        return [base[0]! + t, base[1]! + (line ? t : rand() * span), base[2]! + (line ? t : rand() * span), 1]
+      })
       const block = encodeASTC4x4Block(pixels)
       modes.add(blockMode(block))
       const decoded = decodeASTC4x4Block(block)
       for (let k = 0; k < 16; k++) expect(decoded[k * 4 + 3]).toBe(1)
       expect(rmse(decoded, pixels)).toBeLessThan(span * 0.5)
     }
-    expect(modes).toEqual(new Set([0x053, 0x242]))
+    expect(modes).toEqual(new Set([0x053, 0x242, 0x442]))
   })
 
   it('round-trips a block with non-trivial alpha variation (CEM 12)', () => {
     const block = encodeASTC4x4Block(alphaPixels)
     const decoded = decodeASTC4x4Block(block)
-    // Alpha moves along the endpoint line; RGB roughly constant. 4 palette
-    // entries across 16 alpha targets → ≈ 1/8 worst-case stride.
-    expect(maxAbs(decoded, alphaPixels)).toBeLessThan(0.17)
+    // Alpha moves along the endpoint line; RGB roughly constant. 8 palette
+    // entries across 16 alpha targets → ≈ 1/14 worst-case error.
+    expect(maxAbs(decoded, alphaPixels)).toBeLessThan(0.08)
   })
 
   it('keeps smooth-random error in range over a battery of blocks', () => {
@@ -231,10 +254,10 @@ describe('ASTC 4×4 encode/decode round-trip', () => {
       const decoded = decodeASTC4x4Block(block)
       worst = Math.max(worst, rmse(decoded, pixels))
     }
-    // Random alpha ⇒ these stay in the 2-bit RGBA class: 4 palette entries
-    // over a 16-point smooth gradient → expected RMSE of ~1/16 = 0.0625 for
-    // a perfect fit. Budget is loose but catches regressions.
-    expect(worst).toBeLessThan(0.09)
+    // Random alpha ⇒ RGBA blocks along one line: 8 palette entries over a
+    // 16-point smooth gradient → expected RMSE of ~1/(7·√12) ≈ 0.04 for a
+    // full-range span. Budget is loose but catches regressions.
+    expect(worst).toBeLessThan(0.05)
   })
 })
 
@@ -257,6 +280,21 @@ describe('ASTC 4×4 weight layout', () => {
     const block = encodeASTC4x4Block(pixels)
     expect(blockCem(block)).toBe(_internal.CEM_RGBA_DIRECT)
     expect(Number((bitsOf(block) >> 126n) & 0x3n)).toBe(0x3)
+  })
+
+  it('interleaves the two planes of a dual-plane block (plane 1 at [127:126], plane 2 at [125:124])', () => {
+    // Texel 0: colour bright, alpha 0; the rest: colour dark, alpha mixed.
+    const pixels = makePixels(k => (k === 0 ? [1, 0.8, 0.9, 0] : [0, 0.1, 0, k % 2]))
+    const block = encodeASTC4x4Block(pixels)
+    expect(blockMode(block)).toBe(_internal.BLOCK_MODE_4x4_DUAL)
+    expect(blockSplit(block)).toBe(3)
+    const bits = bitsOf(block)
+    const w1 = Number((bits >> 126n) & 0x3n)
+    const w2 = Number((bits >> 124n) & 0x3n)
+    expect(w1).toBe(3)
+    // Alpha 0 is one end of its own line, whichever way it is oriented.
+    expect([0, 3]).toContain(w2)
+    expect(decodeASTC4x4Block(block)[3]).toBeLessThan(0.02)
   })
 
   it('packs weight 0 of a 3-bit block at bits [127:125] (LSB at 127)', () => {
@@ -404,4 +442,94 @@ describe('ASTC 4×4 bit writer round-trip', () => {
     expect(() => bw.write(127, 2, 0)).toThrow(/out-of-range/)
     expect(() => bw.write(-1, 1, 0)).toThrow(/out-of-range/)
   })
+})
+
+describe('ASTC 4×4 QUANT_160 / QUANT_48 endpoint ranges', () => {
+  it('quint blocks round-trip for all 125 quint tuples', () => {
+    for (let i = 0; i < 125; i++) {
+      const q = [i % 5, Math.floor(i / 5) % 5, Math.floor(i / 25)] as const
+      const Q = _internal.encodeQuints(q[0], q[1], q[2])
+      expect(Q).toBeGreaterThanOrEqual(0)
+      expect(Q).toBeLessThan(128)
+      expect(_internal.decodeQuints(Q)).toEqual([...q])
+    }
+  })
+
+  it('unquantises to 160 and 48 distinct levels, symmetric about 127.5', () => {
+    for (const [n, unq] of [
+      [160, _internal.unq160],
+      [48, _internal.unq48],
+    ] as const) {
+      const levels = new Set(Array.from({ length: n }, (_, v) => unq(v)))
+      expect(levels.size).toBe(n)
+      expect(levels.has(0)).toBe(true)
+      expect(levels.has(255)).toBe(true)
+      for (const l of levels) expect(levels.has(255 - l)).toBe(true)
+    }
+  })
+
+  it("the GPU encoders' closed-form quantiser produces valid, near-optimal codes in every range", () => {
+    // Mirrors `quant` in astc4x4*.wgsl: [scale, bias, kmax, radix, step, digit].
+    const ranges = [
+      [192, _internal.unq192, 0.75, 0.66, 95, 3, 4, 1],
+      [160, _internal.unq160, 0.625, 0.75, 79, 5, 8, 1.5],
+      [48, _internal.unq48, 0.1849, 0.54, 23, 3, 16.25, 5.5],
+    ] as const
+    for (const [range, unq, scale, bias, kmax, radix, step, digit] of ranges) {
+      const seen = new Set<number>()
+      for (let i = 0; i <= 2550; i++) {
+        const x = i / 10
+        const up = x > 127.5
+        const u = up ? 255 - x : x
+        const k = Math.min(Math.floor(u * scale + bias), kmax)
+        const n = Math.floor(k / radix)
+        const d = k - n * radix
+        const low = Math.floor(n * step + d * digit)
+        const level = up ? 255 - low : low
+        const plainBits = (n << 1) | (up ? 1 : 0)
+        const ise = d * (range === 192 ? 64 : range === 160 ? 32 : 16) + plainBits
+        expect(unq(ise)).toBe(level)
+        const best = _internal.nearestLevel(range, x)
+        expect(Math.abs(level - x)).toBeLessThanOrEqual(Math.abs(best - x) + 1)
+        seen.add(level)
+      }
+      expect(seen.size).toBe(range)
+    }
+  })
+})
+
+describe('ASTC 4×4 decoder vs Arm astcenc', () => {
+  // Pseudo-random blocks (block mode, CEM and partition count fixed, every
+  // other bit random) with the RGBA8 texels Arm's astcenc 5.3 decodes them
+  // to. astcenc truncates the 16-bit result where we round, hence < 1.
+  const vectors: readonly (readonly [name: string, block: string, rgba: string])[] = [
+    [
+      'dual-plane CEM 8, QUANT_160',
+      '4204f579f8281a0bf4d9dc0aecd6fac8',
+      '69bc31ff698246ff71bc31ff6c8246ff6ebc31ff6ca03bff6cbc31ff69bc31ff696651ff6c8246ff6ebc31ff69bc31ff6ebc31ff6e8246ff71bc31ff69a03bff',
+    ],
+    [
+      'dual-plane CEM 12, QUANT_48',
+      '4284217ddb4ac0f9de5bc6be1c551838',
+      '36251041344229613625104b344229613261434b3261434b3625104b307f5c6134422941307f5c56307f5c61326143563261434b34422941307f5c4b307f5c56',
+    ],
+    [
+      'CEM 12, QUANT_192',
+      '5380a39522ed79974439ce6310dd17bf',
+      '92a77fc7b5b58ded6d97719e809f78b4a4ae86dab5b58deda4ae86da92a77fc738815c654988637838815c656d97719e809f78b4b5b58ded809f78b46d97719e',
+    ],
+    [
+      'CEM 8, QUANT_192',
+      '4202cddc0675d1b161cfbe3530ee978e',
+      '8cacbcff90c7cbff91d2d0ff94e8dcff90c7cbff90c7cbff93e0d8ff8ba8baff93e0d8ff92d6d3ff94e4daff90c7cbff8db5c1ff95ecdeff8fc3c8ff91cdceff',
+    ],
+  ]
+  const fromHex = (hex: string): Uint8Array => Uint8Array.from(hex.match(/../g)!, h => parseInt(h, 16))
+  for (const [name, block, rgba] of vectors) {
+    it(name, () => {
+      const decoded = decodeASTC4x4Block(fromHex(block))
+      const want = fromHex(rgba)
+      for (let i = 0; i < 64; i++) expect(Math.abs(decoded[i]! * 255 - want[i]!)).toBeLessThan(1)
+    })
+  }
 })

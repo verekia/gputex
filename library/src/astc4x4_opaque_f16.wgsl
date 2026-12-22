@@ -4,45 +4,30 @@
 // caller promises that every texel of the source has alpha 255 (see
 // `EncodeOptions.opaque`; `compressTexture` derives the promise from the
 // image file itself — JPEG, PNG without an alpha channel or tRNS chunk, WebP
-// without alpha). It is the general kernel's algorithm restricted to the
-// two opaque block classes, and produces blocks of the same quality (within
-// 0.02 dB on real textures, +0.08 dB on the colour test card):
+// without alpha).
 //
-//       gray   → CEM 0 (luminance), 5-bit weights, mode 0x253
-//       colour → CEM 8 (RGB): QUANT_192 endpoints + 4-bit weights (mode
-//                0x242) when the block spans more than 12 levels, exact
-//                8-bit endpoints + 3-bit weights (mode 0x053) otherwise
+// It is the general kernel with the alpha lane and the two translucent
+// layouts removed; astc4x4_fast_f16.wgsl documents the design. Layouts:
 //
-// (principal-axis endpoints from a covariance power iteration seeded with
-// the largest-variance column, bbox-clamped; rounded-projection weights —
-// astc4x4_fast_f16.wgsl documents the design measurements, astc4x4_ref.ts
-// the block layouts and ISE.)
+//   gray   → CEM 0 mode 0x253: 8-bit L0/L1,      5-bit weights
+//   colour → CEM 8 mode 0x242: QUANT_192 (trit), 4-bit weights
+//                  mode 0x053: QUANT_256,        3-bit weights
+//                  mode 0x442: QUANT_160 (quint), DUAL PLANE, 2-bit weights
+//                              per plane
 //
-// What the promise buys is a different SHAPE, which is where the time goes
-// on mobile GPUs:
+// What the promise buys:
 //   • 12 texture fetches per block instead of 16: three channels × four
-//     textureGather quads, no alpha. Adreno's cost is close to proportional
-//     to the fetch count.
-//   • No translucent path. The general kernel's RGBA covariance + refit is
-//     the largest part of its code, and mobile shader compilers price the
-//     WHOLE shader: with that path present the same colour-path code ran
-//     up to 2× slower on Mali and 3× on Adreno (register allocation falls
-//     off a cliff), whichever way the path was written.
-//   • Quad-major data: the block is twelve vec4s (one per channel per 2×2
-//     quad) held in registers, and every per-texel pass is four vec4
-//     operations — no function-local texel array (a memory round trip per
-//     access on Mali) and no 16-step loops.
-// Per-dispatch compute time against the general kernel on the same opaque
-// 1024² images (interleaved, same session):
-//       Mali-G76 (Galaxy S10)   colour ×0.68–0.73   gray ×0.38–0.39
-//       Adreno 620 (Pixel 5)    colour ×0.84–0.92   gray ×0.76
-//       Apple M3                colour ×0.92–0.94   gray ×0.88
-// The same quad-major rewrite of the general kernel (all three classes) did
-// NOT pay: translucent content 1.3–2.2× slower on Mali and everything ~3×
-// slower on Adreno — which is why this is a second module and not a
-// replacement.
+//     textureGather quads. Adreno's cost is close to proportional to the
+//     fetch count.
+//   • Three-channel math and four layouts to pack instead of six.
+// Statically (Arm malioc, Mesa ir3 / ACO) a colour block costs ×0.98–1.02 on
+// Mali, ×0.96 on Adreno and ×1.06 the vector instructions on RDNA3 against
+// the single-plane opaque kernel before it, for +2.4 dB on average (8 images:
+// normal maps +2.0..3.8, packed maps +4.0, rock albedo +2.0, gray maps
+// unchanged). These are compiler estimates, not timings.
 enable f16;
 alias h = f16;
+alias h2 = vec2<f16>;
 alias h3 = vec3<f16>;
 alias h4 = vec4<f16>;
 struct Params { blocks_x: u32, blocks_y: u32, width: u32, height: u32, y0: u32, };
@@ -52,31 +37,25 @@ struct Params { blocks_x: u32, blocks_y: u32, width: u32, height: u32, y0: u32, 
 @group(0) @binding(3) var smp: sampler;
 
 // Float -> u32 for exact integers in [0, 2^23): x + 2^23 holds x in its
-// mantissa, so bitcast(x + MAGIC) ^ MAGIC_BITS == x (or masked, for small
-// fields). WGSL's u32(float) is a SATURATING conversion (compares + selects
-// around the convert).
+// mantissa, so bitcast(x + MAGIC) ^ MAGIC_BITS == x. WGSL's u32(float) is a
+// SATURATING conversion (compares + selects around the convert).
 const MAGIC = 8388608.0;
 const MAGIC_BITS = 0x4B000000u;
-fn hbits(x: f16, mask: u32) -> u32 {
-  return bitcast<u32>(f32(x) + MAGIC) & mask;
-}
-fn fu(x: f32) -> u32 {
-  return bitcast<u32>(x + MAGIC) ^ MAGIC_BITS;
-}
-fn fu3(x: vec3<f32>) -> vec3<u32> {
-  return bitcast<vec3<u32>>(x + MAGIC) ^ vec3<u32>(MAGIC_BITS);
-}
-fn hu2(x: vec2<f16>) -> vec2<u32> {
-  return bitcast<vec2<u32>>(vec2<f32>(x) + MAGIC) ^ vec2<u32>(MAGIC_BITS);
-}
-fn hu4(x: h4) -> vec4<u32> {
-  return bitcast<vec4<u32>>(vec4<f32>(x) + MAGIC) ^ vec4<u32>(MAGIC_BITS);
-}
+fn hu(x: h) -> u32 { return bitcast<u32>(f32(x) + MAGIC) ^ MAGIC_BITS; }
+fn hu3(x: h3) -> vec3<u32> { return bitcast<vec3<u32>>(vec3<f32>(x) + MAGIC) ^ vec3<u32>(MAGIC_BITS); }
+fn hu4(x: h4) -> vec4<u32> { return bitcast<vec4<u32>>(vec4<f32>(x) + MAGIC) ^ vec4<u32>(MAGIC_BITS); }
 
-// Horizontal reductions of one quad.
+// Horizontal reductions of one quad, and of a block given as four quads.
 fn hmin(v: h4) -> h { return min(min(v.x, v.y), min(v.z, v.w)); }
 fn hmax(v: h4) -> h { return max(max(v.x, v.y), max(v.z, v.w)); }
 fn hsum(v: h4) -> h { return (v.x + v.y) + (v.z + v.w); }
+fn bmin(a: h4, b: h4, c: h4, d: h4) -> h { return hmin(min(min(a, b), min(c, d))); }
+fn bmax(a: h4, b: h4, c: h4, d: h4) -> h { return hmax(max(max(a, b), max(c, d))); }
+fn bsum(a: h4, b: h4, c: h4, d: h4) -> h { return hsum((a + b) + (c + d)); }
+
+// Σ of a channel in f32. The deviations below are taken in f32 too: Metal's
+// fast-math reassociates an f16 mean subtraction and loses its low bits.
+fn msum(a: h4, b: h4, c: h4, d: h4) -> f32 { let s = (vec4<f32>(a) + vec4<f32>(b)) + (vec4<f32>(c) + vec4<f32>(d)); return (s.x + s.y) + (s.z + s.w); }
 
 // One 2×2 quad, one vec4 per channel, in textureGather component order:
 // x = (0,1), y = (1,1), z = (1,0), w = (0,0).
@@ -95,7 +74,6 @@ fn load_quad(p: vec2<i32>, mx: vec2<i32>) -> Quad {
   );
 }
 
-
 // ISE trit-block encoder: 5 trits → the 8-bit T field (the inverse of the
 // spec's trit-block decode; all 243 tuples round-trip — see the ref tests).
 fn trit_enc(t0: u32, t1: u32, t2: u32, t3: u32, t4: u32) -> u32 {
@@ -103,43 +81,221 @@ fn trit_enc(t0: u32, t1: u32, t2: u32, t3: u32, t4: u32) -> u32 {
   return select(select((t4 << 7u) | (t3 << 5u) | c, (t3 << 7u) | 96u | c, t4 == 2u), ((c >> 2u) << 5u) | 28u | (c & 3u), t3 == 2u && t4 == 2u);
 }
 
-// Nearest QUANT_192 endpoint (one trit + 6 bits) to x ∈ [0,255]. The 192
-// unquantised levels are every value ≤ 127 that is not ≡ 3 (mod 4), plus
-// their mirror images 255 − u above: lower-half value u = 4q + t (t < 3)
-// is ISE value trit t, bits q << 1; the upper half sets bit 0 (the spec's
-// A-mask inversion). A value that falls on an excluded slot moves to the
-// nearer representable neighbour (a fixed direction instead costs up to
-// 0.4 dB on smooth content). Returns (ISE value = trit·64 + bits, level).
-fn q192(x: f32) -> vec2<u32> {
-  let v = fu(clamp(floor(x + 0.5), 0.0, 255.0));
-  let up = v > 127u;
-  var u = select(v, 255u - v, up);
-  if ((u & 3u) == 3u) {
-    let xu = select(x, 255.0 - x, up);
-    u = select(u - 1u, u + 1u, xu > f32(u) && u < 127u);
-  }
-  return vec2<u32>(((u & 3u) << 6u) | ((u >> 2u) << 1u) | u32(up), select(u, 255u - u, up));
+// ISE quint-block encoder: 3 quints → the 7-bit Q field (inverse of the
+// spec's quint-block decode; all 125 tuples round-trip — see the ref tests).
+fn quint_enc(q0: u32, q1: u32, q2: u32) -> u32 {
+  let c = select((q1 << 3u) | q0, (q0 << 3u) | 5u, q1 == 4u);
+  let r = select((q2 << 5u) | c, (c & 1u) | 6u | (c & 24u) | ((~c & 6u) << 4u), q2 == 4u);
+  return select(r, select(6u | (q2 << 3u), 7u, q2 == 4u), q0 == 4u && q1 == 4u);
 }
 
+// Endpoint quantiser for every colour layout. x ∈ [0, 255] → lev, the level
+// the decoder reconstructs, and ise, the integer-sequence value
+// digit·2^bits + (n << 1 | upper-half bit). The lower half of a range is
+// ⌊n·step + d·digit⌋ over n and the trit / quint d, the upper half its
+// mirror image 255 − u; k = n·radix + d counts the levels, and
+// k = ⌊u·scale + bias⌋ is within 1% of the optimal rounding.
+//   QUANT_192: 4n + d,  d < 3   (every value but u ≡ 3 mod 4)
+//   QUANT_160: 8n + ⌊1.5d⌋,  d < 5
+//   QUANT_256: small, x rounded
+struct Quant { lev: h3, ise: h3 };
+fn quant(x: h3, dual: bool, small: bool) -> Quant {
+  let up = x > h3(127.5);
+  let u = select(x, h(255.0) - x, up);
+  // (scale, bias, k max, 1/radix) and (radix, step, digit, digit weight).
+  let q = select(h4(0.75, 0.66, 95.0, 0.3335), h4(0.625, 0.75, 79.0, 0.2002), dual);
+  let r = select(h4(3.0, 4.0, 1.0, 64.0), h4(5.0, 8.0, 1.5, 32.0), dual);
+  let k = min(floor(u * q.x + q.y), h3(q.z));
+  let n = floor(k * q.w);
+  let d = k - n * r.x;
+  let l = floor(n * r.y + d * r.z);
+  let e = floor(x + h(0.5));
+  var o: Quant;
+  o.lev = select(select(l, h(255.0) - l, up), e, small);
+  o.ise = select(d * r.w + n * h(2.0) + select(h3(0.0), h3(1.0), up), e, small);
+  return o;
+}
 
 // Luminance weights of one quad: exact nearest entry of the QUANT_32 grid
 // (unq = 2w for w ≤ 15, 2w + 2 for w ≥ 16 — a 4-wide gap at the middle, so
-// uniform rounding is wrong there): best candidate of each half, keep the
-// closer.
-fn wl(x: h4, l0f: h, sc: h) -> vec4<u32> {
-  let v = floor(x * h(255.0) + h(0.5)) - l0f; // exact integers
-  let u = clamp(v * sc, h4(0.0), h4(64.0));
-  let wlo = clamp(floor(u * h(0.5) + h(0.5)), h4(0.0), h4(15.0));
-  let whi = clamp(floor((u - h(2.0)) * h(0.5) + h(0.5)), h4(16.0), h4(31.0));
-  let pick = abs(u - wlo * h(2.0)) <= abs(u - (whi * h(2.0) + h(2.0)));
-  return hu4(select(whi, wlo, pick));
+// uniform rounding is wrong there). x is the channel in [0, 1], sc = 64/span.
+fn lum_weights(x: h4, l0: h, sc: h) -> vec4<u32> {
+  let v = floor(x * h(255.0) + h(0.5)) - l0; // exact integers
+  let u = min(v * sc, h4(64.0));
+  let g = u * h(0.5);
+  return hu4(select(max(floor(g - h(0.5)), h4(16.0)), min(floor(g + h(0.5)), h4(15.0)), u <= h4(32.0)));
 }
 
-// Colour weights of one quad on the d0 → d0 + dir/32 line, packed as two
-// bytes of 4-bit weights: x = texels (0,0),(1,0), y = texels (0,1),(1,1).
-fn wq(r: h4, g: h4, b: h4, d0: h3, dir: h3, inv: h, lmax: h) -> vec2<u32> {
-  let w = clamp(floor(((r - d0.x) * dir.x + (g - d0.y) * dir.y + (b - d0.z) * dir.z) * inv + h(0.5)), h4(0.0), h4(lmax));
-  return hu2(vec2<f16>(w.w + w.z * h(16.0), w.x + w.y * h(16.0)));
+// One-dimensional least squares for one plane. t = projections relative to
+// their mean, tmin / tmax their extremes. Levels L come from the range
+// inset by δ/2 = 0.2 of a level at each end (they stay in [0, lmax] without
+// a clamp); the regression line t ≈ a + b·L gives the end points. All
+// texels on one level: keep the extremes.
+fn refit(t0: h4, t1: h4, t2: h4, t3: h4, tmin: h, tmax: h, lmax: h) -> h2 {
+  let k = (lmax + h(0.4)) / max(tmax - tmin, h(0.02));
+  let o = h(0.3) - tmin * k;
+  let l0 = floor(t0 * k + o); let l1 = floor(t1 * k + o);
+  let l2 = floor(t2 * k + o); let l3 = floor(t3 * k + o);
+  let sL = bsum(l0, l1, l2, l3);
+  let sLL = (dot(l0, l0) + dot(l1, l1)) + (dot(l2, l2) + dot(l3, l3));
+  let sLt = (dot(l0, t0) + dot(l1, t1)) + (dot(l2, t2) + dot(l3, t3));
+  let den = sLL - sL * sL * h(1.0 / 16.0);
+  let b = sLt / max(den, h(0.5));
+  let a = sL * b * h(-1.0 / 16.0); // Σt = 0
+  return select(h2(tmin, tmax), h2(a, a + b * lmax), den > h(0.7));
+}
+
+// One quad's weights as two half-rows: x = texels (0,0) (1,0), y = (0,1)
+// (1,1), fields st = 16 or 8 apart. Dual plane interleaves 2 + 2 bits per
+// texel, plane 1 first: the nibble w1 + 4·w2.
+fn quad_weights(t: h4, s: h4, m1: h2, m2: h2, lmax: h, st: h) -> vec2<f32> {
+  let w = floor(saturate(t * m1.x + m1.y) * lmax + h(0.5)) + h(4.0) * floor(saturate(s * m2.x + m2.y) * h(3.0) + h(0.5));
+  return vec2<f32>(h2(w.w + w.z * st, w.x + w.y * st));
+}
+
+// ---------------- Luminance: CEM 0, 5-bit weights ----------------
+fn luminance(r0: h4, r1: h4, r2: h4, r3: h4) -> vec4<u32> {
+  var w0: u32; var w1: u32; var w2: u32; var w3: u32;
+  // Scalar [0,255]-integer domain, end points at the exact extremes; 32
+  // palette levels make a refit unnecessary.
+  let lf0 = floor(bmin(r0, r1, r2, r3) * h(255.0) + h(0.5));
+  let lf1 = floor(bmax(r0, r1, r2, r3) * h(255.0) + h(0.5));
+  let L0 = hu(lf0);
+  let L1 = hu(lf1);
+  let sc = h(64.0) / max(lf1 - lf0, h(1.0)); // ≤ 64, no overflow; flat → all 0
+  let a = lum_weights(r0, lf0, sc); let b = lum_weights(r1, lf0, sc);
+  let c = lum_weights(r2, lf0, sc); let d = lum_weights(r3, lf0, sc);
+  // Stream bit q = 5k + j for texel k = 4y + x lives at block bit 127 − q;
+  // quad components are w = (0,0), z = (1,0), x = (0,1), y = (1,1).
+  let s0 = a.w | (a.z << 5u) | (b.w << 10u) | (b.z << 15u) | (a.x << 20u) | (a.y << 25u) | (b.x << 30u);
+  let s1 = (b.x >> 2u) | (b.y << 3u) | (c.w << 8u) | (c.z << 13u) | (d.w << 18u) | (d.z << 23u) | (c.x << 28u);
+  let s2 = (c.x >> 4u) | (c.y << 1u) | (d.x << 6u) | (d.y << 11u);
+  w0 = 0x253u | (L0 << 17u) | (L1 << 25u);
+  w1 = (L1 >> 7u) | reverseBits(s2);
+  w2 = reverseBits(s1);
+  w3 = reverseBits(s0);
+  return vec4<u32>(w0, w1, w2, w3);
+}
+
+// ---------------- Opaque colour: one or two planes ----------------
+fn opaque_colour(r0: h4, r1: h4, r2: h4, r3: h4, g0: h4, g1: h4, g2: h4, g3: h4, b0: h4, b1: h4, b2: h4, b3: h4) -> vec4<u32> {
+  var w0: u32; var w1: u32; var w2: u32; var w3: u32;
+  // Deviations from the mean, ×16.
+  let M = vec3<f32>(msum(r0, r1, r2, r3), msum(g0, g1, g2, g3), msum(b0, b1, b2, b3));
+  let m = h3(M);
+  let dr0 = h4(vec4<f32>(r0) * 16.0 - M.x); let dr1 = h4(vec4<f32>(r1) * 16.0 - M.x); let dr2 = h4(vec4<f32>(r2) * 16.0 - M.x); let dr3 = h4(vec4<f32>(r3) * 16.0 - M.x);
+  let dg0 = h4(vec4<f32>(g0) * 16.0 - M.y); let dg1 = h4(vec4<f32>(g1) * 16.0 - M.y); let dg2 = h4(vec4<f32>(g2) * 16.0 - M.y); let dg3 = h4(vec4<f32>(g3) * 16.0 - M.y);
+  let db0 = h4(vec4<f32>(b0) * 16.0 - M.z); let db1 = h4(vec4<f32>(b1) * 16.0 - M.z); let db2 = h4(vec4<f32>(b2) * 16.0 - M.z); let db3 = h4(vec4<f32>(b3) * 16.0 - M.z);
+  // Covariance.
+  let vrr = (dot(dr0, dr0) + dot(dr1, dr1)) + (dot(dr2, dr2) + dot(dr3, dr3));
+  let vgg = (dot(dg0, dg0) + dot(dg1, dg1)) + (dot(dg2, dg2) + dot(dg3, dg3));
+  let vbb = (dot(db0, db0) + dot(db1, db1)) + (dot(db2, db2) + dot(db3, db3));
+  let vgb = (dot(dg0, db0) + dot(dg1, db1)) + (dot(dg2, db2) + dot(dg3, db3));
+  let vrb = (dot(dr0, db0) + dot(dr1, db1)) + (dot(dr2, db2) + dot(dr3, db3));
+  let vrg = (dot(dr0, dg0) + dot(dr1, dg1)) + (dot(dr2, dg2) + dot(dr3, dg3));
+  let nr = h(1.0) / max(max(vrr, max(vgg, vbb)), h(1e-3));
+  // C as its diagonal D and off-diagonal K = (gb, rb, rg), so that C·v is
+  // D·v + K.zxy·v.yzx + K.yzx·v.zxy.
+  let D = h3(vrr, vgg, vbb) * nr;
+  let K = h3(vgb, vrb, vrg) * nr;
+  // Diagonal of its square.
+  let D2 = D * D + K.zxy * K.zxy + K.yzx * K.yzx;
+  // Plane decision (general kernel's header): lam = variance on the best
+  // single line, lc[c] = on the best line with channel c removed (exact).
+  let T = D.x + D.y + D.z;
+  let S = D2.x + D2.y + D2.z;
+  let lam = h(0.5) * (T + sqrt(max(h(2.0) * S - T * T, h(0.0))));
+  let Tc = h3(T) - D;
+  let Sc = (h3(S) - h(2.0) * D2) + D * D;
+  let lc = h(0.5) * (Tc + sqrt(max(h(2.0) * Sc - Tc * Tc, h3(0.0))));
+  let ex = lc + D;
+  let em = max(ex.x, max(ex.y, ex.z));
+  let dual = em * h(0.9375) - h(0.02) * nr > lam * h(224.0 / 225.0);
+  let ch = select(select(0u, 1u, ex.y == em), 2u, ex.z == em);
+  // one = one-hot mask of the split channel, 0 for a single plane.
+  let one = select(h3(0.0), h3(1.0), vec3<bool>(dual) & (vec3<u32>(ch) == vec3<u32>(0u, 1u, 2u)));
+  let rest = h3(1.0) - one;
+  // Axis of the remaining channels: their largest covariance column, then
+  // one power step. Both are rescaled by that channel's variance, which
+  // keeps a faint line next to a dominant split channel in f16's range.
+  let Dr = D * rest;
+  let e = max(Dr.x, max(Dr.y, Dr.z));
+  let j = Dr == h3(e);
+  let re = h(1.0) / max(e, h(1e-4));
+  var v = select(select(h3(K.y, K.x, D.z), h3(K.z, D.y, K.x), j.y), h3(D.x, K.z, K.y), j.x) * rest * re;
+  v = (D * v + K.zxy * v.yzx + K.yzx * v.zxy) * rest * re;
+  let ax = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
+  // Plane coordinates (t = first plane, s = split channel), then the refit.
+  let t0 = dr0 * ax.x + dg0 * ax.y + db0 * ax.z;
+  let t1 = dr1 * ax.x + dg1 * ax.y + db1 * ax.z;
+  let t2 = dr2 * ax.x + dg2 * ax.y + db2 * ax.z;
+  let t3 = dr3 * ax.x + dg3 * ax.y + db3 * ax.z;
+  let s0 = dr0 * one.x + dg0 * one.y + db0 * one.z;
+  let s1 = dr1 * one.x + dg1 * one.y + db1 * one.z;
+  let s2 = dr2 * one.x + dg2 * one.y + db2 * one.z;
+  let s3 = dr3 * one.x + dg3 * one.y + db3 * one.z;
+  let tmin = bmin(t0, t1, t2, t3);
+  let tmax = bmax(t0, t1, t2, t3);
+  let small = !dual && tmax - tmin <= h(18.0 * 16.0 / 255.0);
+  let lmax = select(select(h(15.0), h(7.0), small), h(3.0), dual);
+  let et = refit(t0, t1, t2, t3, tmin, tmax, lmax);
+  let smin = bmin(s0, s1, s2, s3);
+  let smax = bmax(s0, s1, s2, s3);
+  let es = h2(smin, smax) + (smax - smin) * h2(0.06, -0.06);
+  // End points in [0, 255], quantised one after the other (see header).
+  let mv = m * h(255.0 / 16.0);
+  let axv = ax * h(255.0 / 16.0);
+  let onv = one * h(255.0 / 16.0);
+  let x0 = clamp(mv + et.x * axv + es.x * onv, h3(0.0), h3(255.0));
+  let q0 = quant(x0, dual, small);
+  let x1 = clamp(mv + et.y * axv + es.y * onv - (q0.lev - x0) * h(0.3), h3(0.0), h3(255.0));
+  let q1 = quant(x1, dual, small);
+  // Blue-contraction ordering on the decoded levels.
+  let sw = (one == h3(0.0)) & vec3<bool>(q0.lev.x + q0.lev.y + q0.lev.z > q1.lev.x + q1.lev.y + q1.lev.z);
+  let E0 = select(q0.lev, q1.lev, sw);
+  let E1 = select(q1.lev, q0.lev, sw);
+  let I0 = hu3(select(q0.ise, q1.ise, sw));
+  let I1 = hu3(select(q1.ise, q0.ise, sw));
+  // Weight maps from the stored coordinates, w = saturate(t·m.x + m.y)·lmax,
+  // using the decoded end points' positions on the axis.
+  let e0 = (E0 - mv) * h(16.0 / 255.0);
+  let de = (E1 - E0) * h(16.0 / 255.0);
+  let dt = dot(de, ax);
+  let ds = dot(de, one);
+  let kt = select(h(0.0), h(1.0) / dt, abs(dt) > h(0.03));
+  let ks = select(h(0.0), h(1.0) / ds, abs(ds) > h(0.03));
+  let mt = h2(kt, -dot(e0, ax) * kt);
+  let ms = h2(ks, -dot(e0, one) * ks);
+  let st = select(h(16.0), h(8.0), small);
+  let p0 = quad_weights(t0, s0, mt, ms, lmax, st); let p1 = quad_weights(t1, s1, mt, ms, lmax, st);
+  let p2 = quad_weights(t2, s2, mt, ms, lmax, st); let p3 = quad_weights(t3, s3, mt, ms, lmax, st);
+  // rows[y] = the four weights of row y; stream bit q → block bit 127 − q.
+  let rows = bitcast<vec4<u32>>(vec4<f32>(p0, p2) + vec4<f32>(p1, p3) * f32(st * st) + MAGIC) ^ vec4<u32>(MAGIC_BITS);
+  w2 = reverseBits(rows.z | (rows.w << 16u));
+  w3 = reverseBits(rows.x | (rows.y << 16u));
+  if (dual) {
+    // Mode 0x442, CEM 8: QUANT_160, two quint groups of 3 × 5 bits + 7
+    // from bit 17; the second plane's channel in bits 62–63.
+    let a = I0 & vec3<u32>(31u); let b = I1 & vec3<u32>(31u);
+    let q = quint_enc(I0.x >> 5u, I1.x >> 5u, I0.y >> 5u);
+    let r = quint_enc(I1.y >> 5u, I0.z >> 5u, I1.z >> 5u);
+    w0 = 0x10442u | (a.x << 17u) | ((q & 7u) << 22u) | (b.x << 25u) | ((q >> 3u) << 30u);
+    w1 = a.y | (q & 0x60u) | (b.y << 7u) | ((r & 7u) << 12u) | (a.z << 15u) | ((r & 0x18u) << 17u) | (b.z << 22u) | ((r >> 5u) << 27u) | (ch << 30u);
+  } else if (small) {
+    // Mode 0x053, CEM 8: six bytes from bit 17.
+    w0 = 0x10053u | (I0.x << 17u) | (I1.x << 25u);
+    w1 = (I1.x >> 7u) | (I0.y << 1u) | (I1.y << 9u) | (I0.z << 17u) | (I1.z << 25u);
+    w2 = (I1.z >> 7u) | reverseBits((rows.z >> 8u) | (rows.w << 4u));
+    w3 = reverseBits(rows.x | (rows.y << 12u) | (rows.z << 24u));
+  } else {
+    // Mode 0x242, CEM 8: QUANT_192 trits, 46 bits from bit 17 — a group of
+    // five values with its T field, then B1 with its lone trit.
+    let a = I0 & vec3<u32>(63u); let b = I1 & vec3<u32>(63u);
+    let t = trit_enc(I0.x >> 6u, I1.x >> 6u, I0.y >> 6u, I1.y >> 6u, I0.z >> 6u);
+    w0 = 0x10242u | (a.x << 17u) | ((t & 3u) << 23u) | (b.x << 25u) | ((t >> 2u) << 31u);
+    w1 = ((t >> 3u) & 1u) | (a.y << 1u) | ((t & 16u) << 3u) | (b.y << 8u) | ((t & 0x60u) << 9u) | (a.z << 16u) | ((t >> 7u) << 22u) | (I1.z << 23u);
+  }
+  return vec4<u32>(w0, w1, w2, w3);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -150,190 +306,42 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
   let bi = gid.y * params.blocks_x + gid.x;
   let base = vec2<i32>(i32(gid.x) * 4, i32(gid.y) * 4);
 
-  // Load pass: the block as four 2×2 quads per channel (cr0 = red of the
-  // top-left quad; quad 1 = top-right, 2 = bottom-left, 3 = bottom-right).
-  var cr0: h4; var cg0: h4; var cb0: h4;
-  var cr1: h4; var cg1: h4; var cb1: h4;
-  var cr2: h4; var cg2: h4; var cb2: h4;
-  var cr3: h4; var cg3: h4; var cb3: h4;
+  // The block as four 2×2 quads per channel (quad 1 = top right, 2 = bottom
+  // left, 3 = bottom right).
+  var r0: h4; var g0: h4; var b0: h4;
+  var r1: h4; var g1: h4; var b1: h4;
+  var r2: h4; var g2: h4; var b2: h4;
+  var r3: h4; var g3: h4; var b3: h4;
   if (u32(base.x) + 4u <= params.width && u32(base.y) + 4u <= params.height) {
-    let cc = (vec2<f32>(base) + vec2<f32>(1.0)) / vec2<f32>(textureDimensions(src_tex));
-    cr0 = h4(textureGather(0, src_tex, smp, cc));
-    cg0 = h4(textureGather(1, src_tex, smp, cc));
-    cb0 = h4(textureGather(2, src_tex, smp, cc));
-    cr1 = h4(textureGather(0, src_tex, smp, cc, vec2<i32>(2, 0)));
-    cg1 = h4(textureGather(1, src_tex, smp, cc, vec2<i32>(2, 0)));
-    cb1 = h4(textureGather(2, src_tex, smp, cc, vec2<i32>(2, 0)));
-    cr2 = h4(textureGather(0, src_tex, smp, cc, vec2<i32>(0, 2)));
-    cg2 = h4(textureGather(1, src_tex, smp, cc, vec2<i32>(0, 2)));
-    cb2 = h4(textureGather(2, src_tex, smp, cc, vec2<i32>(0, 2)));
-    cr3 = h4(textureGather(0, src_tex, smp, cc, vec2<i32>(2, 2)));
-    cg3 = h4(textureGather(1, src_tex, smp, cc, vec2<i32>(2, 2)));
-    cb3 = h4(textureGather(2, src_tex, smp, cc, vec2<i32>(2, 2)));
+    let uv = (vec2<f32>(base) + vec2<f32>(1.0)) / vec2<f32>(textureDimensions(src_tex));
+    r0 = h4(textureGather(0, src_tex, smp, uv));
+    g0 = h4(textureGather(1, src_tex, smp, uv));
+    b0 = h4(textureGather(2, src_tex, smp, uv));
+    r1 = h4(textureGather(0, src_tex, smp, uv, vec2<i32>(2, 0)));
+    g1 = h4(textureGather(1, src_tex, smp, uv, vec2<i32>(2, 0)));
+    b1 = h4(textureGather(2, src_tex, smp, uv, vec2<i32>(2, 0)));
+    r2 = h4(textureGather(0, src_tex, smp, uv, vec2<i32>(0, 2)));
+    g2 = h4(textureGather(1, src_tex, smp, uv, vec2<i32>(0, 2)));
+    b2 = h4(textureGather(2, src_tex, smp, uv, vec2<i32>(0, 2)));
+    r3 = h4(textureGather(0, src_tex, smp, uv, vec2<i32>(2, 2)));
+    g3 = h4(textureGather(1, src_tex, smp, uv, vec2<i32>(2, 2)));
+    b3 = h4(textureGather(2, src_tex, smp, uv, vec2<i32>(2, 2)));
   } else {
     let mx = vec2<i32>(i32(params.width) - 1, i32(params.height) - 1);
-    let q0 = load_quad(base + vec2<i32>(0, 0), mx); cr0 = q0.r; cg0 = q0.g; cb0 = q0.b;
-    let q1 = load_quad(base + vec2<i32>(2, 0), mx); cr1 = q1.r; cg1 = q1.g; cb1 = q1.b;
-    let q2 = load_quad(base + vec2<i32>(0, 2), mx); cr2 = q2.r; cg2 = q2.g; cb2 = q2.b;
-    let q3 = load_quad(base + vec2<i32>(2, 2), mx); cr3 = q3.r; cg3 = q3.g; cb3 = q3.b;
+    let c0 = load_quad(base + vec2<i32>(0, 0), mx); r0 = c0.r; g0 = c0.g; b0 = c0.b;
+    let c1 = load_quad(base + vec2<i32>(2, 0), mx); r1 = c1.r; g1 = c1.g; b1 = c1.b;
+    let c2 = load_quad(base + vec2<i32>(0, 2), mx); r2 = c2.r; g2 = c2.g; b2 = c2.b;
+    let c3 = load_quad(base + vec2<i32>(2, 2), mx); r3 = c3.r; g3 = c3.g; b3 = c3.b;
   }
-  let lo3 = h3(hmin(min(min(cr0, cr1), min(cr2, cr3))), hmin(min(min(cg0, cg1), min(cg2, cg3))), hmin(min(min(cb0, cb1), min(cb2, cb3))));
-  let hi3 = h3(hmax(max(max(cr0, cr1), max(cr2, cr3))), hmax(max(max(cg0, cg1), max(cg2, cg3))), hmax(max(max(cb0, cb1), max(cb2, cb3))));
-  // Exactly grayscale: R == G == B in every texel (equal 8-bit channels
-  // convert to identical f16s).
-  let gray = all(cr0 == cg0) && all(cr0 == cb0) && all(cr1 == cg1) && all(cr1 == cb1) && all(cr2 == cg2) && all(cr2 == cb2) && all(cr3 == cg3) && all(cr3 == cb3);
+  let gray = all(r0 == g0) && all(r0 == b0) && all(r1 == g1) && all(r1 == b1) && all(r2 == g2) && all(r2 == b2) && all(r3 == g3) && all(r3 == b3);
 
-  var w0: u32; var w1: u32; var w2: u32; var w3: u32;
-
+  var w: vec4<u32>;
   if (gray) {
-    // ---------------- Luminance path: CEM 0, 5-bit weights ----------------
-    // Scalar [0,255]-integer domain. Endpoints at the exact extremes (the
-    // 8-bit values round-trip f16 exactly); 32 palette levels make an LSQ
-    // refit unnecessary.
-    let L0 = hbits(floor(lo3.x * h(255.0) + h(0.5)), 255u);
-    let L1 = hbits(floor(hi3.x * h(255.0) + h(0.5)), 255u);
-    var s0 = 0u; var s1 = 0u; var s2 = 0u;
-    if (L1 > L0) {
-      let l0f = h(f32(L0));
-      let sc = h(64.0) / h(f32(L1 - L0)); // span ≥ 1 → sc ≤ 64, no overflow
-      let g0 = wl(cr0, l0f, sc); let g1 = wl(cr1, l0f, sc); let g2 = wl(cr2, l0f, sc); let g3 = wl(cr3, l0f, sc);
-      // Stream bit q = 5k + j for texel k = 4y + x; quad components are
-      // w = (0,0), z = (1,0), x = (0,1), y = (1,1).
-      s0 = g0.w | (g0.z << 5u) | (g1.w << 10u) | (g1.z << 15u) | (g0.x << 20u) | (g0.y << 25u) | (g1.x << 30u);
-      s1 = (g1.x >> 2u) | (g1.y << 3u) | (g2.w << 8u) | (g2.z << 13u) | (g3.w << 18u) | (g3.z << 23u) | (g2.x << 28u);
-      s2 = (g2.x >> 4u) | (g2.y << 1u) | (g3.x << 6u) | (g3.y << 11u);
-    }
-    // Mode 0x253, partitions−1 = 0, CEM 0, L0 @17, L1 @25 (top bit spills
-    // into w1 bit 0); stream word q∈[0,31] → block bits 127…96 via
-    // reverseBits, q∈[32,63] → 95…64, q∈[64,79] → 63…48.
-    w0 = 0x253u | (L0 << 17u) | (L1 << 25u);
-    w1 = (L1 >> 7u) | reverseBits(s2);
-    w2 = reverseBits(s1);
-    w3 = reverseBits(s0);
+    w = luminance(r0, r1, r2, r3);
   } else {
-    // ------------- Colour: CEM 8, two bit budgets (header) -------------
-    // Seed endpoints from the block's principal colour axis (covariance
-    // power-iteration from the largest-variance column; the bbox diagonal
-    // is sign-blind on anti-correlated channels). Deviations are
-    // pre-scaled ×16 so covariance entries for shallow blocks stay in
-    // f16's normal range (span ~1/255 → d² ≈ 1e-3) while full-range sums
-    // stay ≤4096; the iteration renormalises by the max component (a
-    // plain length() of the matvec output could overflow f16), so only the
-    // direction survives.
-    let mean3 = h3(hsum(((cr0 + cr1) + (cr2 + cr3))), hsum(((cg0 + cg1) + (cg2 + cg3))), hsum(((cb0 + cb1) + (cb2 + cb3)))) * h(1.0 / 16.0);
-    let dr0 = (cr0 - mean3.x) * h(16.0); let dr1 = (cr1 - mean3.x) * h(16.0); let dr2 = (cr2 - mean3.x) * h(16.0); let dr3 = (cr3 - mean3.x) * h(16.0);
-    let dg0 = (cg0 - mean3.y) * h(16.0); let dg1 = (cg1 - mean3.y) * h(16.0); let dg2 = (cg2 - mean3.y) * h(16.0); let dg3 = (cg3 - mean3.y) * h(16.0);
-    let db0 = (cb0 - mean3.z) * h(16.0); let db1 = (cb1 - mean3.z) * h(16.0); let db2 = (cb2 - mean3.z) * h(16.0); let db3 = (cb3 - mean3.z) * h(16.0);
-    let cxx = ((dot(dr0, dr0) + dot(dr1, dr1)) + (dot(dr2, dr2) + dot(dr3, dr3)));
-    let cyy = ((dot(dg0, dg0) + dot(dg1, dg1)) + (dot(dg2, dg2) + dot(dg3, dg3)));
-    let czz = ((dot(db0, db0) + dot(db1, db1)) + (dot(db2, db2) + dot(db3, db3)));
-    let cxy = ((dot(dr0, dg0) + dot(dr1, dg1)) + (dot(dr2, dg2) + dot(dr3, dg3)));
-    let cxz = ((dot(dr0, db0) + dot(dr1, db1)) + (dot(dr2, db2) + dot(dr3, db3)));
-    let cyz = ((dot(dg0, db0) + dot(dg1, db1)) + (dot(dg2, db2) + dot(dg3, db3)));
-    let c0v = h3(cxx, cxy, cxz);
-    let c1v = h3(cxy, cyy, cyz);
-    let c2v = h3(cxz, cyz, czz);
-    var seed_lo = lo3;
-    var seed_hi = hi3;
-    // The seed column's largest entry is its diagonal one (|cov_ij| ≤
-    // √(var_i·var_j) ≤ the largest variance), so dividing by it normalises
-    // the seed the same way the iteration does. A zero variance everywhere
-    // is a flat block: keep the bbox endpoints (lo == hi).
-    let dmax = max(cxx, max(cyy, czz));
-    var axis = c0v;
-    if (cyy > cxx) { axis = c1v; }
-    if (czz > max(cxx, cyy)) { axis = c2v; }
-    axis = axis / max(dmax, h(1e-4));
-    var axis_ok = dmax >= h(1e-4);
-    // 6 iterations: the axis IS the endpoint quality here (no refit).
-    for (var it: u32 = 0u; it < 6u; it = it + 1u) {
-      let nv = h3(dot(c0v, axis), dot(c1v, axis), dot(c2v, axis));
-      let m = max(max(abs(nv.x), abs(nv.y)), abs(nv.z));
-      if (m < h(1e-4)) { axis_ok = false; break; }
-      axis = nv / m;
-    }
-    if (axis_ok) {
-      axis = axis / length(axis);
-      // Extents along the axis, from the ×16 deviations.
-      let t0 = dr0 * axis.x + dg0 * axis.y + db0 * axis.z; let t1 = dr1 * axis.x + dg1 * axis.y + db1 * axis.z; let t2 = dr2 * axis.x + dg2 * axis.y + db2 * axis.z; let t3 = dr3 * axis.x + dg3 * axis.y + db3 * axis.z;
-      let t_min = hmin(min(min(t0, t1), min(t2, t3))) * h(1.0 / 16.0);
-      let t_max = hmax(max(max(t0, t1), max(t2, t3))) * h(1.0 / 16.0);
-      seed_lo = mean3 + t_min * axis;
-      seed_hi = mean3 + t_max * axis;
-    }
-    // Endpoints: the PCA extents, bbox-clamped (on multi-cluster blocks the
-    // axis extents overshoot the data per channel and would decode to
-    // colours that exist nowhere in the block).
-    let x0 = vec3<f32>(clamp(seed_lo, lo3, hi3)) * 255.0;
-    let x1 = vec3<f32>(clamp(seed_hi, lo3, hi3)) * 255.0;
-    // Bit budget: span ≤ 12 → exact QUANT_256 endpoints + 8 weight levels
-    // (mode 0x053), wider → QUANT_192 endpoints + 16 levels (mode 0x242).
-    let span3 = hi3 - lo3;
-    let small = max(max(span3.x, span3.y), span3.z) <= h(12.0 / 255.0);
-    var r0: vec2<u32>; var g0: vec2<u32>; var b0: vec2<u32>;
-    var r1: vec2<u32>; var g1: vec2<u32>; var b1: vec2<u32>;
-    if (small) {
-      let e0 = fu3(clamp(floor(x0 + 0.5), vec3<f32>(0.0), vec3<f32>(255.0)));
-      let e1 = fu3(clamp(floor(x1 + 0.5), vec3<f32>(0.0), vec3<f32>(255.0)));
-      r0 = vec2<u32>(e0.x); g0 = vec2<u32>(e0.y); b0 = vec2<u32>(e0.z);
-      r1 = vec2<u32>(e1.x); g1 = vec2<u32>(e1.y); b1 = vec2<u32>(e1.z);
-    } else {
-      r0 = q192(x0.x); g0 = q192(x0.y); b0 = q192(x0.z);
-      r1 = q192(x1.x); g1 = q192(x1.y); b1 = q192(x1.z);
-    }
-    // Blue-contraction ordering on the UNQUANTISED levels, before the
-    // weight pass so the weights come out oriented (no reflection).
-    if (r0.y + g0.y + b0.y > r1.y + g1.y + b1.y) {
-      let tr = r0; r0 = r1; r1 = tr;
-      let tg = g0; g0 = g1; g1 = tg;
-      let tb = b0; b0 = b1; b1 = tb;
-    }
-    let d0 = h3(vec3<f32>(vec3<u32>(r0.y, g0.y, b0.y))) * h(1.0 / 255.0);
-    let d1 = h3(vec3<f32>(vec3<u32>(r1.y, g1.y, b1.y))) * h(1.0 / 255.0);
-    // Weight pass — one code path for both budgets (mixed warps would
-    // otherwise run two): weights land as 4-bit nibbles, levels = 16 or 8.
-    // ×32 pre-scale as in the other formats (distinct levels are ≥1/255
-    // apart, so dd₃₂ ≥ 0.0157 and the flat threshold only catches identical
-    // ones).
-    let lmax = select(h(15.0), h(7.0), small);
-    let dir = (d1 - d0) * h(32.0);
-    let dd = dot(dir, dir);
-    var s0 = 0u; var s1 = 0u;
-    if (dd >= h(0.008)) {
-      let inv = lmax * h(32.0) / dd;
-      let p0 = wq(cr0, cg0, cb0, d0, dir, inv, lmax); let p1 = wq(cr1, cg1, cb1, d0, dir, inv, lmax); let p2 = wq(cr2, cg2, cb2, d0, dir, inv, lmax); let p3 = wq(cr3, cg3, cb3, d0, dir, inv, lmax);
-      // Texel k = 4y + x carries stream bits 4k…4k+3.
-      s0 = p0.x | (p1.x << 8u) | (p0.y << 16u) | (p1.y << 24u);
-      s1 = p2.x | (p3.x << 8u) | (p2.y << 16u) | (p3.y << 24u);
-    }
-    if (small) {
-      // Mode 0x053: endpoints as plain bytes from bit 17; the 3-bit weight
-      // stream (48 bits) is the nibbles compacted: 8 nibbles → 24 bits.
-      var c0 = (s0 & 0x07070707u) | ((s0 & 0x70707070u) >> 1u);
-      c0 = (c0 & 0x003F003Fu) | ((c0 & 0x3F003F00u) >> 2u);
-      c0 = (c0 & 0x00000FFFu) | ((c0 & 0x0FFF0000u) >> 4u);
-      var c1 = (s1 & 0x07070707u) | ((s1 & 0x70707070u) >> 1u);
-      c1 = (c1 & 0x003F003Fu) | ((c1 & 0x3F003F00u) >> 2u);
-      c1 = (c1 & 0x00000FFFu) | ((c1 & 0x0FFF0000u) >> 4u);
-      w0 = 0x053u | (8u << 13u) | (r0.x << 17u) | (r1.x << 25u);
-      w1 = (r1.x >> 7u) | (g0.x << 1u) | (g1.x << 9u) | (b0.x << 17u) | (b1.x << 25u);
-      w2 = (b1.x >> 7u) | reverseBits(c1 >> 8u);
-      w3 = reverseBits(c0 | (c1 << 24u));
-    } else {
-      // Mode 0x242, CEM 8 @13. Endpoint ISE (v0..v5 = R0 R1 G0 G1 B0 B1,
-      // 46 bits from bit 17): group 1 = v0..v4 with trit field T, group 2 =
-      // v5 with its lone trit as 2 bits (T of (t5,0,0,0,0) is t5 itself).
-      // Weight stream bit q = 4k + j lives at block bit 127 − q.
-      let tg = trit_enc(r0.x >> 6u, r1.x >> 6u, g0.x >> 6u, g1.x >> 6u, b0.x >> 6u);
-      w0 = 0x242u | (8u << 13u) | ((r0.x & 63u) << 17u) | ((tg & 3u) << 23u) | ((r1.x & 63u) << 25u) | (((tg >> 2u) & 1u) << 31u);
-      w1 = ((tg >> 3u) & 1u) | ((g0.x & 63u) << 1u) | (((tg >> 4u) & 1u) << 7u) | ((g1.x & 63u) << 8u)
-        | (((tg >> 5u) & 3u) << 14u) | ((b0.x & 63u) << 16u) | ((tg >> 7u) << 22u) | ((b1.x & 63u) << 23u)
-        | ((b1.x >> 6u) << 29u);
-      w2 = reverseBits(s1);
-      w3 = reverseBits(s0);
-    }
+    w = opaque_colour(r0, r1, r2, r3, g0, g1, g2, g3, b0, b1, b2, b3);
   }
 
   let o = bi * 4u;
-  dst[o] = w0; dst[o + 1u] = w1; dst[o + 2u] = w2; dst[o + 3u] = w3;
+  dst[o] = w.x; dst[o + 1u] = w.y; dst[o + 2u] = w.z; dst[o + 3u] = w.w;
 }
