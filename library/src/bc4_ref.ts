@@ -24,8 +24,8 @@
 // round-trip externally-encoded blocks.
 //
 // This encoder is an independent yardstick for the shaders (bc4*.wgsl,
-// bc5*.wgsl), not a mirror of them: they score several level assignments and
-// come out ahead of it. The decoder is what the tests measure both with.
+// bc5*.wgsl), not a mirror of them: they fit once from a different seed. The
+// decoder is what the tests measure both with.
 //
 // Numeric precision: all arithmetic happens in normalized [0, 1]. Real
 // hardware does integer-domain interpolation which can differ by ~1 LSB per

@@ -12,33 +12,21 @@
 //     an exhaustive search on packed-1024 and under 0.05 dB elsewhere.
 //   • Texels are held as d = hi − v ≥ 0, so level 0 is red0. hi is the
 //     block maximum, but at least 7.
-//   • THREE ASSIGNMENTS, best one kept. With 8-bit end points the grid is
-//     fine enough that a single least-squares fit is limited by WHICH level
-//     each texel got: a block's values fall into the levels very differently
-//     if the range is mapped onto 7.3, 7.4 or 6.4 level steps. Each map
-//     d → floor(d·k + o) is scored in closed form from ΣL, ΣL², ΣL·d: the
-//     least-squares line through its levels explains s·cov(L, d) of the
-//     variance, and rounding its end points to integers by (x, y) adds
-//     about 5.7·(x² + y²) + 4.6·x·y (the quadratic form of an even spread
-//     of levels; the exact one is not measurably better). red1 is rounded
-//     given red0's rounding error. The offset round and the single seed
-//     with inset ends that this replaces came down to one such map.
-//   • The maps were optimised jointly on the ten 1K test channels. A fourth
-//     adds 0.08 dB for another ~20% of ALU, a refit after the final indices
-//     0.04 dB; neither is worth it.
-//   • SPANS ≤ 7 (incl. flat blocks) use k = 1 in the first map: levels land
-//     on every integer the block holds, so it is lossless. hi ≥ 7 keeps
+//   • ONE FIT. Seed levels L = floor(d·7.3125/r + 0.344) for a range r, the
+//     least-squares line through them from ΣL, ΣL², ΣL·d, its ends rounded to
+//     integers, nearest levels on that line, and finally both ends shifted by
+//     the rounded mean error (+0.05 dB for 2–8% of the arithmetic). The slope
+//     and offset of the seed were fitted on the 1K test channels.
+//   • SPANS ≤ 7 (incl. flat blocks) use k = 1 in the seed: levels land on
+//     every integer the block holds, so it is lossless. hi ≥ 7 keeps
 //     red1 = hi − 7 in range for near-black blocks.
-//   • Against the previous kernel (inset seed, one refit, offset round),
-//     PSNR over the encoded channels:
-//       BC5, 10 images: mean +0.54 dB (range +0.39..+1.18)
-//         tangent-space normal maps +0.44..+1.18, packed-1024 +0.68
-//       BC4, 16 images: mean +0.43 dB (range +0.27..+0.59)
-//         roughness +0.38..+0.55, AO +0.42..+0.45, displacement +0.39..+0.59
-//     An exhaustive search over all end point pairs is another 0.2–0.4 dB
-//     away. Static cost ×1.2–1.6 (Mali, RDNA3, Adreno; compiler estimates,
-//     not timings) — the ALU of this kernel is small next to the other
-//     codecs', and large sources are read-bound.
+//   • SPEED comes first. The kernel before it seeded with inset ends, refitted
+//     them, and rounded with an offset; this one gives the same PSNR (within
+//     0.005 dB on 16 channels) for ×0.85–0.94 the static cost (Mali, RDNA3,
+//     Adreno; f32 module ×0.91–1.00; compiler estimates, not timings).
+//     Scoring three seeds in closed form and keeping the best adds
+//     0.4–0.5 dB, but costs 40–70% more arithmetic. An exhaustive search over
+//     all end point pairs is about 0.8 dB away.
 //   • The 16 texel reads are 8 textureGather fetches (4 quads × R,G) for
 //     interior blocks — byte-identical output to per-texel loads, −3.6%
 //     GPU on 4096² (/ab, 2026-07). Blocks straddling the source edge of a
@@ -48,7 +36,7 @@
 //     size) instead of replicating the last real texel.
 //   • Levels, their sums and d are exact in f16. ΣL·d (≤ 28560) is not: its
 //     partial sums stay ≤ 7140 per lane, off by at most 2 per addition,
-//     which is far below what separates two candidates on such wide blocks.
+//     which moves an end point by a small fraction of a level.
 //   • Apple GPUs (M3 measured) decode BC4/BC5 with BC7-style 6-bit weights
 //     (0,9,18,27,37,46,55,64)/64, not exact sevenths — up to ±0.0067·span
 //     off the spec palette. The encoder targets the spec (/7) palette.
@@ -97,32 +85,6 @@ fn lvl_to_idx(x: u32) -> u32 {
   return y ^ (~((y >> 1u) | (y >> 2u)) & 0x249249u);
 }
 
-// One candidate: levels L = floor(d·k + o), the least-squares line d ≈ e0 +
-// s·L through them, its end points rounded to integers (q0 = hi − red0,
-// q1 = hi − red1), and the block error (less the constant Σ(d − m)²).
-struct Fit { cost: f32, q0: f32, q1: f32 };
-fn trial(d0: h4, d1: h4, d2: h4, d3: h4, m: f32, hi: f32, k: h, o: h) -> Fit {
-  let l0 = floor(d0 * k + o); let l1 = floor(d1 * k + o);
-  let l2 = floor(d2 * k + o); let l3 = floor(d3 * k + o);
-  let sL = f32(hsum(l0 + l1 + l2 + l3));
-  let sLL = f32(hsum(l0 * l0 + l1 * l1 + l2 * l2 + l3 * l3));
-  let ld = vec4<f32>(l0 * d0 + l1 * d1 + l2 * d2 + l3 * d3);
-  let cov = (ld.x + ld.y) + (ld.z + ld.w) - sL * m;
-  // All texels on one level (flat block): cov = 0, both ends at the mean.
-  let s = cov / max(sLL - sL * sL * (1.0 / 16.0), 0.5);
-  let e0 = m - s * sL * (1.0 / 16.0);
-  let e1 = e0 + s * 7.0;
-  let q0 = max(floor(e0 + 0.5), hi - 255.0);
-  let x = q0 - e0;
-  let q1 = min(floor(e1 - x * 0.4 + 0.5), hi);
-  let y = q1 - e1;
-  return Fit((x * x + y * y + 0.8 * x * y) * 5.7 - s * cov, q0, q1);
-}
-fn better(p: Fit, q: Fit) -> Fit {
-  let c = q.cost < p.cost;
-  return Fit(select(p.cost, q.cost, c), select(p.q0, q.q0, c), select(p.q1, q.q1, c));
-}
-
 // One quad's levels as two half-rows of 3-bit fields: x = texels (0,0)
 // (1,0), y = (0,1) (1,1).
 fn half_rows(l: h4) -> vec2<f32> { return vec2<f32>(h2(l.w + l.z * h(8.0), l.x + l.y * h(8.0))); }
@@ -132,27 +94,43 @@ fn encode_channel(v0: h4, v1: h4, v2: h4, v3: h4) -> vec2<u32> {
   let hi = max(bmax(v0, v1, v2, v3), h(7.0));
   let d0 = hi - v0; let d1 = hi - v1; let d2 = hi - v2; let d3 = hi - v3;
   let r = bmax(d0, d1, d2, d3);
-  let m = ((f32(hsum(d0)) + f32(hsum(d1))) + (f32(hsum(d2)) + f32(hsum(d3)))) * (1.0 / 16.0);
+  let m = (f32(hsum(d0 + d1)) + f32(hsum(d2 + d3))) * (1.0 / 16.0);
   let top = f32(hi);
-  let ir = h(1.0) / max(r, h(1.0));
-  // Candidate maps (see header), as slope and offset + ½. Up to 7.34 + ½ and
-  // down to −0.31 + ½, so no level needs a clamp.
-  let exact = r < h(7.5);
-  var f = trial(d0, d1, d2, d3, m, top, select(h(7.32) * ir, h(1.0), exact), select(h(0.52), h(0.5), exact));
-  f = better(f, trial(d0, d1, d2, d3, m, top, h(7.37) * ir, h(0.19)));
-  f = better(f, trial(d0, d1, d2, d3, m, top, h(6.42) * ir, h(0.28)));
 
-  // Nearest levels, packed as 3-bit fields in float (12 bits per half row).
-  let k = h(1.0 / max(f.q1 - f.q0, 1.0));
-  let o = -h(f.q0) * k;
+  // Seed levels, and the least-squares line d ≈ e0 + s·L through them. Its
+  // end points, rounded: q0 = hi − red0, q1 = hi − red1. (All texels on one
+  // level, a flat block: s = 0, both ends at the mean.)
+  let k0 = h(7.3125) / max(r, h(7.3125));
+  let o0 = select(h(0.34375), h(0.5), r < h(7.5));
+  let a0 = floor(d0 * k0 + o0); let a1 = floor(d1 * k0 + o0);
+  let a2 = floor(d2 * k0 + o0); let a3 = floor(d3 * k0 + o0);
+  let sL = f32(hsum(a0 + a1 + a2 + a3));
+  let sLL = f32(hsum(a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3));
+  let ld = vec4<f32>(a0 * d0 + a1 * d1 + a2 * d2 + a3 * d3);
+  let s = ((ld.x + ld.y) + (ld.z + ld.w) - sL * m) / max(sLL - sL * sL * (1.0 / 16.0), 0.5);
+  let e0 = m - s * sL * (1.0 / 16.0);
+  var q0 = max(floor(e0 + 0.5), top - 255.0);
+  var q1 = min(floor(e0 + s * 7.0 + 0.5), top);
+
+  // Nearest levels on that line.
+  let k = h(1.0 / max(q1 - q0, 1.0));
+  let o = -h(q0) * k;
   let l0 = floor(saturate(d0 * k + o) * h(7.0) + h(0.5));
   let l1 = floor(saturate(d1 * k + o) * h(7.0) + h(0.5));
   let l2 = floor(saturate(d2 * k + o) * h(7.0) + h(0.5));
   let l3 = floor(saturate(d3 * k + o) * h(7.0) + h(0.5));
+
+  // Both ends move by the block's rounded mean error, ΣL / 7 / 16 along.
+  let x = floor(m - q0 - (q1 - q0) * f32(hsum(l0 + l1 + l2 + l3)) * (1.0 / 112.0) + 0.5);
+  let y = clamp(x, top - 255.0 - q0, top - q1);
+  q0 = q0 + y;
+  q1 = q1 + y;
+
+  // Packed as 3-bit fields in float (12 bits per half row).
   let w = fu4(vec4<f32>(half_rows(l0), half_rows(l2)) + vec4<f32>(half_rows(l1), half_rows(l3)) * 64.0);
   let ia = lvl_to_idx(w.x | (w.y << 12u));
   let ib = lvl_to_idx(w.z | (w.w << 12u));
-  let e = fu2(vec2<f32>(top - f.q0, top - f.q1));
+  let e = fu2(vec2<f32>(top - q0, top - q1));
   return vec2<u32>(e.x | (e.y << 8u) | (ia << 16u), (ia >> 16u) | (ib << 8u));
 }
 

@@ -29,32 +29,6 @@ uint lvl_to_idx(uint x) {
   return y ^ (~((y >> 1u) | (y >> 2u)) & 0x249249u);
 }
 
-// One candidate: levels L = floor(d·k + o), the least-squares line d ≈ e0 +
-// s·L through them, its end points rounded to integers (q0 = hi − red0,
-// q1 = hi − red1), and the block error (less the constant Σ(d − m)²).
-struct Fit { float cost; float q0; float q1; };
-Fit trial(vec4 d0, vec4 d1, vec4 d2, vec4 d3, float m, float hi, float k, float o) {
-  vec4 l0 = floor(d0 * k + o); vec4 l1 = floor(d1 * k + o);
-  vec4 l2 = floor(d2 * k + o); vec4 l3 = floor(d3 * k + o);
-  float sL = hsum(l0 + l1 + l2 + l3);
-  float sLL = hsum(l0 * l0 + l1 * l1 + l2 * l2 + l3 * l3);
-  vec4 ld = l0 * d0 + l1 * d1 + l2 * d2 + l3 * d3;
-  float cov = (ld.x + ld.y) + (ld.z + ld.w) - sL * m;
-  // All texels on one level (flat block): cov = 0, both ends at the mean.
-  float s = cov / max(sLL - sL * sL * (1.0 / 16.0), 0.5);
-  float e0 = m - s * sL * (1.0 / 16.0);
-  float e1 = e0 + s * 7.0;
-  float q0 = max(floor(e0 + 0.5), hi - 255.0);
-  float x = q0 - e0;
-  float q1 = min(floor(e1 - x * 0.4 + 0.5), hi);
-  float y = q1 - e1;
-  return Fit((x * x + y * y + 0.8 * x * y) * 5.7 - s * cov, q0, q1);
-}
-Fit better(Fit p, Fit q) {
-  bool c = q.cost < p.cost;
-  return Fit((c ? q.cost : p.cost), (c ? q.q0 : p.q0), (c ? q.q1 : p.q1));
-}
-
 // One quad's levels as two half-rows of 3-bit fields: x = texels (0,0)
 // (1,0), y = (0,1) (1,1).
 vec2 half_rows(vec4 l) { return vec2(l.w + l.z * 8.0, l.x + l.y * 8.0); }
@@ -64,27 +38,43 @@ uvec2 encode_channel(vec4 v0, vec4 v1, vec4 v2, vec4 v3) {
   float hi = max(bmax(v0, v1, v2, v3), 7.0);
   vec4 d0 = hi - v0; vec4 d1 = hi - v1; vec4 d2 = hi - v2; vec4 d3 = hi - v3;
   float r = bmax(d0, d1, d2, d3);
-  float m = ((hsum(d0) + hsum(d1)) + (hsum(d2) + hsum(d3))) * (1.0 / 16.0);
+  float m = (hsum(d0 + d1) + hsum(d2 + d3)) * (1.0 / 16.0);
   float top = hi;
-  float ir = 1.0 / max(r, 1.0);
-  // Candidate maps (see header), as slope and offset + ½. Up to 7.34 + ½ and
-  // down to −0.31 + ½, so no level needs a clamp.
-  bool exact = r < 7.5;
-  Fit f = trial(d0, d1, d2, d3, m, top, (exact ? 1.0 : 7.32 * ir), (exact ? 0.5 : 0.52));
-  f = better(f, trial(d0, d1, d2, d3, m, top, 7.37 * ir, 0.19));
-  f = better(f, trial(d0, d1, d2, d3, m, top, 6.42 * ir, 0.28));
 
-  // Nearest levels, packed as 3-bit fields in float (12 bits per half row).
-  float k = 1.0 / max(f.q1 - f.q0, 1.0);
-  float o = -f.q0 * k;
+  // Seed levels, and the least-squares line d ≈ e0 + s·L through them. Its
+  // end points, rounded: q0 = hi − red0, q1 = hi − red1. (All texels on one
+  // level, a flat block: s = 0, both ends at the mean.)
+  float k0 = 7.3125 / max(r, 7.3125);
+  float o0 = (r < 7.5 ? 0.5 : 0.34375);
+  vec4 a0 = floor(d0 * k0 + o0); vec4 a1 = floor(d1 * k0 + o0);
+  vec4 a2 = floor(d2 * k0 + o0); vec4 a3 = floor(d3 * k0 + o0);
+  float sL = hsum(a0 + a1 + a2 + a3);
+  float sLL = hsum(a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3);
+  vec4 ld = a0 * d0 + a1 * d1 + a2 * d2 + a3 * d3;
+  float s = ((ld.x + ld.y) + (ld.z + ld.w) - sL * m) / max(sLL - sL * sL * (1.0 / 16.0), 0.5);
+  float e0 = m - s * sL * (1.0 / 16.0);
+  float q0 = max(floor(e0 + 0.5), top - 255.0);
+  float q1 = min(floor(e0 + s * 7.0 + 0.5), top);
+
+  // Nearest levels on that line.
+  float k = 1.0 / max(q1 - q0, 1.0);
+  float o = -q0 * k;
   vec4 l0 = floor(clamp(d0 * k + o, 0.0, 1.0) * 7.0 + 0.5);
   vec4 l1 = floor(clamp(d1 * k + o, 0.0, 1.0) * 7.0 + 0.5);
   vec4 l2 = floor(clamp(d2 * k + o, 0.0, 1.0) * 7.0 + 0.5);
   vec4 l3 = floor(clamp(d3 * k + o, 0.0, 1.0) * 7.0 + 0.5);
+
+  // Both ends move by the block's rounded mean error, ΣL / 7 / 16 along.
+  float x = floor(m - q0 - (q1 - q0) * hsum(l0 + l1 + l2 + l3) * (1.0 / 112.0) + 0.5);
+  float y = clamp(x, top - 255.0 - q0, top - q1);
+  q0 = q0 + y;
+  q1 = q1 + y;
+
+  // Packed as 3-bit fields in float (12 bits per half row).
   uvec4 w = uvec4(vec4(half_rows(l0), half_rows(l2)) + vec4(half_rows(l1), half_rows(l3)) * 64.0);
   uint ia = lvl_to_idx(w.x | (w.y << 12u));
   uint ib = lvl_to_idx(w.z | (w.w << 12u));
-  uvec2 e = uvec2(vec2(top - f.q0, top - f.q1) + 0.5);
+  uvec2 e = uvec2(vec2(top - q0, top - q1) + 0.5);
   return uvec2(e.x | (e.y << 8u) | (ia << 16u), (ia >> 16u) | (ib << 8u));
 }
 
