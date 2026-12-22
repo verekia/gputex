@@ -23,20 +23,31 @@
 //     follow a channel that moves on its own — a normal map's X against Y,
 //     packed ORM maps, alpha against colour — and no number of weight
 //     levels fixes that. Splitting one channel onto its own weights does.
-//     Against the previous single-plane-only kernel: +3.2..4.5 dB on normal
-//     maps, +4.2 dB on packed ORM maps, +2.1 dB on rock albedo, +2.0..9.2 dB
-//     on translucent sources, no image worse (29 images, 1K–4K).
-//   • PLANE DECISION, closed form, no trial encodes. With C the block
+//     Against the older single-plane-only kernel: +2.4..6.3 dB on normal
+//     maps, +4.5 dB on packed ORM maps, +2.2 dB on rock albedo, +2.0..9.8 dB
+//     on translucent sources, no image worse (18 images).
+//   • WHICH CHANNEL to split, closed form, no trial encodes. With C the block
 //     covariance and T = tr, S = tr(·²) of a matrix, its largest eigenvalue
 //     is ½(T + √(2S − T²)) — exact for rank ≤ 2 (every opaque block with
 //     one channel removed), an underestimate by about λ2λ3/λ1 otherwise.
 //     T and S of C with channel c removed follow from diag C and diag C² by
 //     subtraction, so all four candidates cost three vec4 operations. The
-//     split explaining the most variance wins, if weighting it by 15/16
-//     (4 levels) still beats the single line at 224/225 (16 levels) or
-//     48/49 (8 levels). 15/16 is measured: uniform data would give 8/9,
-//     but the refit follows clusters (8/9 cost 0.3 dB). The small additive
-//     charge pays for the coarser endpoints; it decides near-flat blocks.
+//     split explaining the most variance is the candidate.
+//   • ONE PLANE OR TWO, by measurement. What two planes lose to their four
+//     levels depends on the block: 1/9 of the variance for even data, next
+//     to nothing for the two-valued data of masks, seams and flat-shaded
+//     art. So both planes are refitted first, which yields the variance they
+//     really explain, and they win if that beats ALL of the best single
+//     line's variance. (Assuming a fixed 1/16 loss instead cost 1.7 dB on
+//     the normal test card, 0.8 dB on cut-out foliage, 0.3 dB on packed maps
+//     and wood normals.) The additive charge pays for the coarser endpoints
+//     and decides near-flat blocks; the 0.1% margin covers f16 rounding.
+//     Encoding both ways and keeping the better gains 0.03 dB more on
+//     average, 0.12 dB at most.
+//     If one plane wins, its axis is the top eigenvector of the 2×2
+//     covariance of the two planes' coordinates. That stays within 0.012 dB
+//     of the true principal axis, and rotating the coordinates replaces a
+//     second search and projection.
 //   • AXIS. The largest column of C without the split channel, plus two
 //     power steps (one costs up to 0.04 dB, three gain nothing: the refit
 //     absorbs the rest). Every step is rescaled by the remaining channels'
@@ -45,8 +56,9 @@
 //     channel dominates.
 //   • REFIT, one dimension per plane. Project on the axis, assign levels
 //     over a slightly inset range (δ = 0.4), and regress the projections on
-//     the levels. Three moments give the end points; the vector solve of
-//     the previous version needed the pixels twice.
+//     the levels. The moments give the end points and the explained variance.
+//     Σt is not quite zero in f16 (the block mean is rounded) and must not be
+//     dropped: that cost up to 0.05 dB and misjudged the planes.
 //   • ENDPOINTS. `quant` handles every ISE range with one formula: the
 //     lower half of a range is level(n, d) = ⌊n·step + d·digit⌋ for a trit
 //     or quint d, the upper half mirrors it as 255 − u. 30% of endpoint 0's
@@ -65,8 +77,8 @@
 //     registers; every per-texel pass is four vec4 operations. No texel
 //     array, no loops, one path for all colour blocks. Statically (all
 //     branches, loops unrolled: Arm malioc, Mesa ACO / ir3) this kernel is
-//     ×0.57 the previous one on Mali-G76, ×0.59 G78, ×0.65 G720, ×0.63
-//     Adreno 6xx/7xx, ×0.92 RDNA3, and does not spill (it spilled ~190
+//     ×0.63 the older single-plane one on Mali-G76, ×0.59 G78, ×0.74 G720,
+//     ×0.71 Adreno 6xx/7xx, ×1.04 RDNA3, and does not spill (it spilled ~190
 //     bytes per invocation). These are compiler estimates, not timings.
 //   • f16 range: deviations are pre-scaled ×16 (a 1/255 span would square
 //     into the subnormals; full-range sums stay ≤ 4096), and the covariance
@@ -77,6 +89,7 @@
 enable f16;
 alias h = f16;
 alias h2 = vec2<f16>;
+alias h3 = vec3<f16>;
 alias h4 = vec4<f16>;
 struct Params { blocks_x: u32, blocks_y: u32, width: u32, height: u32, y0: u32, };
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
@@ -166,9 +179,10 @@ fn lum_weights(x: h4, l0: h, sc: h) -> vec4<u32> {
 // One-dimensional least squares for one plane. t = projections relative to
 // their mean, tmin / tmax their extremes. Levels L come from the range
 // inset by δ/2 = 0.2 of a level at each end (they stay in [0, lmax] without
-// a clamp); the regression line t ≈ a + b·L gives the end points. All
-// texels on one level: keep the extremes.
-fn refit(t0: h4, t1: h4, t2: h4, t3: h4, tmin: h, tmax: h, lmax: h) -> h2 {
+// a clamp); the regression line t ≈ a + b·L gives the end points (x, y) and
+// the variance it explains (z, summed over the texels). All texels on one
+// level: keep the extremes.
+fn refit(t0: h4, t1: h4, t2: h4, t3: h4, tmin: h, tmax: h, lmax: h) -> h3 {
   let k = (lmax + h(0.4)) / max(tmax - tmin, h(0.02));
   let o = h(0.3) - tmin * k;
   let l0 = floor(t0 * k + o); let l1 = floor(t1 * k + o);
@@ -177,9 +191,10 @@ fn refit(t0: h4, t1: h4, t2: h4, t3: h4, tmin: h, tmax: h, lmax: h) -> h2 {
   let sLL = (dot(l0, l0) + dot(l1, l1)) + (dot(l2, l2) + dot(l3, l3));
   let sLt = (dot(l0, t0) + dot(l1, t1)) + (dot(l2, t2) + dot(l3, t3));
   let den = sLL - sL * sL * h(1.0 / 16.0);
-  let b = sLt / max(den, h(0.5));
-  let a = sL * b * h(-1.0 / 16.0); // Σt = 0
-  return select(h2(tmin, tmax), h2(a, a + b * lmax), den > h(0.7));
+  let sT = bsum(t0, t1, t2, t3);
+  let b = (sLt - sL * sT * h(1.0 / 16.0)) / max(den, h(0.5));
+  let a = (sT - sL * b) * h(1.0 / 16.0);
+  return select(h3(tmin, tmax, 0.0), h3(a, a + b * lmax, b * b * den), den > h(0.7));
 }
 
 // One quad's weights as two half-rows: x = texels (0,0) (1,0), y = (0,1)
@@ -258,25 +273,26 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
     let A = h2(vrg, vba) * nr;
     let B = h2(vrb, vga) * nr;
     let C = h2(vra, vgb) * nr;
-    // Diagonal of its square.
-    let D2 = (D * D + A.xxyy * A.xxyy) + (B.xyxy * B.xyxy + C.xyyx * C.xyyx);
-    // Plane decision (see header): lam = variance on the best single line,
-    // lc[c] = on the best line with channel c removed.
-    let T = D.x + D.y + D.z + D.w;
+    // Which channel to split (see header), in f32: next to a full alpha step
+    // the variance of the colour is within f16's rounding error.
+    // D2 = diagonal of C²; lam = variance on the best single line; lc[c] = on
+    // the best line with channel c removed.
+    let D1 = vec4<f32>(D); let Af = vec4<f32>(A.xxyy); let Bf = vec4<f32>(B.xyxy); let Cf = vec4<f32>(C.xyyx);
+    let D2 = (D1 * D1 + Af * Af) + (Bf * Bf + Cf * Cf);
+    let T = D1.x + D1.y + D1.z + D1.w;
     let S = D2.x + D2.y + D2.z + D2.w;
-    let lam = h(0.5) * (T + sqrt(max(h(2.0) * S - T * T, h(0.0))));
-    let Tc = h4(T) - D;
-    let Sc = (h4(S) - h(2.0) * D2) + D * D;
-    let lc = h(0.5) * (Tc + sqrt(max(h(2.0) * Sc - Tc * Tc, h4(0.0))));
-    let ex = lc + D;
+    let lam = 0.5 * (T + sqrt(max(2.0 * S - T * T, 0.0)));
+    let Tc = vec4<f32>(T) - D1;
+    let Sc = (vec4<f32>(S) - 2.0 * D2) + D1 * D1;
+    let lc = 0.5 * (Tc + sqrt(max(2.0 * Sc - Tc * Tc, vec4<f32>(0.0))));
+    let ex = lc + D1;
     let em = max(max(ex.x, ex.y), max(ex.z, ex.w));
-    let dual = em * h(0.9375) - select(h(0.35), h(0.02), opaque) * nr > lam * select(h(48.0 / 49.0), h(224.0 / 225.0), opaque);
     var ch = select(0u, 1u, ex.y == em);
     ch = select(ch, 2u, ex.z == em);
     ch = select(ch, 3u, ex.w == em);
-    // one = one-hot mask of the split channel, 0 for a single plane.
-    let one = select(h4(0.0), h4(1.0), vec4<bool>(dual) & (vec4<u32>(ch) == vec4<u32>(0u, 1u, 2u, 3u)));
-    let rest = h4(1.0) - one;
+    // One-hot mask of the split channel.
+    let hot = select(h4(0.0), h4(1.0), vec4<u32>(ch) == vec4<u32>(0u, 1u, 2u, 3u));
+    let rest = h4(1.0) - hot;
     // Axis of the remaining channels: their largest covariance column, then
     // two power steps. All are rescaled by that channel's variance, which
     // keeps a faint line next to a dominant split channel in f16's range.
@@ -288,23 +304,43 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
     v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
     v = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
     v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
-    let ax = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
-    // Plane coordinates (t = first plane, s = split channel), then the refit.
-    let t0 = (dr0 * ax.x + dg0 * ax.y) + (db0 * ax.z + da0 * ax.w);
-    let t1 = (dr1 * ax.x + dg1 * ax.y) + (db1 * ax.z + da1 * ax.w);
-    let t2 = (dr2 * ax.x + dg2 * ax.y) + (db2 * ax.z + da2 * ax.w);
-    let t3 = (dr3 * ax.x + dg3 * ax.y) + (db3 * ax.z + da3 * ax.w);
-    let s0 = (dr0 * one.x + dg0 * one.y) + (db0 * one.z + da0 * one.w);
-    let s1 = (dr1 * one.x + dg1 * one.y) + (db1 * one.z + da1 * one.w);
-    let s2 = (dr2 * one.x + dg2 * one.y) + (db2 * one.z + da2 * one.w);
-    let s3 = (dr3 * one.x + dg3 * one.y) + (db3 * one.z + da3 * one.w);
+    let rx = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
+    // Plane coordinates: r = the other channels on their axis, s = the split one.
+    let r_0 = (dr0 * rx.x + dg0 * rx.y) + (db0 * rx.z + da0 * rx.w);
+    let r_1 = (dr1 * rx.x + dg1 * rx.y) + (db1 * rx.z + da1 * rx.w);
+    let r_2 = (dr2 * rx.x + dg2 * rx.y) + (db2 * rx.z + da2 * rx.w);
+    let r_3 = (dr3 * rx.x + dg3 * rx.y) + (db3 * rx.z + da3 * rx.w);
+    let s0 = (dr0 * hot.x + dg0 * hot.y) + (db0 * hot.z + da0 * hot.w);
+    let s1 = (dr1 * hot.x + dg1 * hot.y) + (db1 * hot.z + da1 * hot.w);
+    let s2 = (dr2 * hot.x + dg2 * hot.y) + (db2 * hot.z + da2 * hot.w);
+    let s3 = (dr3 * hot.x + dg3 * hot.y) + (db3 * hot.z + da3 * hot.w);
+    // Two planes, 4 levels each: refit both and see how much variance they explain.
+    var et = refit(r_0, r_1, r_2, r_3, bmin(r_0, r_1, r_2, r_3), bmax(r_0, r_1, r_2, r_3), h(3.0));
+    var es = refit(s0, s1, s2, s3, bmin(s0, s1, s2, s3), bmax(s0, s1, s2, s3), h(3.0));
+    let dual = f32((et.z + es.z - select(h(0.25), h(0.025), opaque)) * nr) > lam * 1.001;
+    // One plane: the best line lies in the span of the two axes, along the
+    // top eigenvector (c, s) of their 2×2 covariance.
+    let crs = h(2.0) * nr * ((dot(r_0, s0) + dot(r_1, s1)) + (dot(r_2, s2) + dot(r_3, s3)));
+    let vs = dot(D, hot);
+    let df = h(em - f32(vs)) - vs;
+    let hy = sqrt(df * df + crs * crs);
+    let ro = select(h2(crs, hy - df), h2(hy + df + h(1e-3), crs), df >= h(0.0));
+    let cs = select(ro * inverseSqrt(max(dot(ro, ro), h(6.2e-5))), h2(1.0, 0.0), dual);
+    let one = select(h4(0.0), hot, dual);
+    let ax = rx * cs.x + hot * cs.y;
+    let t0 = r_0 * cs.x + s0 * cs.y;
+    let t1 = r_1 * cs.x + s1 * cs.y;
+    let t2 = r_2 * cs.x + s2 * cs.y;
+    let t3 = r_3 * cs.x + s3 * cs.y;
     let tmin = bmin(t0, t1, t2, t3);
     let tmax = bmax(t0, t1, t2, t3);
     let small = opaque && !dual && tmax - tmin <= h(18.0 * 16.0 / 255.0);
     let tri = small || !(opaque || dual); // 3-bit weights
     let lmax = select(select(h(15.0), h(7.0), tri), h(3.0), dual);
-    let et = refit(t0, t1, t2, t3, tmin, tmax, lmax);
-    let es = refit(s0, s1, s2, s3, bmin(s0, s1, s2, s3), bmax(s0, s1, s2, s3), h(3.0));
+    if (!dual) {
+      et = refit(t0, t1, t2, t3, tmin, tmax, lmax);
+      es = h3(0.0);
+    }
     // End points in [0, 255], quantised one after the other (see header).
     let mv = m * h(255.0 / 16.0);
     let axv = ax * h(255.0 / 16.0);

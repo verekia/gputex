@@ -86,7 +86,7 @@ Quant quant(vec4 x, bool dual, bool opaque, bool small) {
   vec4 e = floor(x + 0.5);
   Quant o;
   o.lev = (small ? e : mix(l, 255.0 - l, up));
-  o.ise = (small ? e : d * r.w + n * 2.0 + vec4(up));
+  o.ise = (small ? e : d * r.w + n * 2.0 + mix(vec4(0.0), vec4(1.0), up));
   return o;
 }
 
@@ -103,9 +103,10 @@ uvec4 lum_weights(vec4 x, float l0, float sc) {
 // One-dimensional least squares for one plane. t = projections relative to
 // their mean, tmin / tmax their extremes. Levels L come from the range
 // inset by δ/2 = 0.2 of a level at each end (they stay in [0, lmax] without
-// a clamp); the regression line t ≈ a + b·L gives the end points. All
-// texels on one level: keep the extremes.
-vec2 refit(vec4 t0, vec4 t1, vec4 t2, vec4 t3, float tmin, float tmax, float lmax) {
+// a clamp); the regression line t ≈ a + b·L gives the end points (x, y) and
+// the variance it explains (z, summed over the texels). All texels on one
+// level: keep the extremes.
+vec3 refit(vec4 t0, vec4 t1, vec4 t2, vec4 t3, float tmin, float tmax, float lmax) {
   float k = (lmax + 0.4) / max(tmax - tmin, 0.02);
   float o = 0.3 - tmin * k;
   vec4 l0 = floor(t0 * k + o); vec4 l1 = floor(t1 * k + o);
@@ -114,9 +115,10 @@ vec2 refit(vec4 t0, vec4 t1, vec4 t2, vec4 t3, float tmin, float tmax, float lma
   float sLL = (dot(l0, l0) + dot(l1, l1)) + (dot(l2, l2) + dot(l3, l3));
   float sLt = (dot(l0, t0) + dot(l1, t1)) + (dot(l2, t2) + dot(l3, t3));
   float den = sLL - sL * sL * (1.0 / 16.0);
-  float b = sLt / max(den, 0.5);
-  float a = sL * b * (-1.0 / 16.0); // Σt = 0
-  return (den > 0.7 ? vec2(a, a + b * lmax) : vec2(tmin, tmax));
+  float sT = bsum(t0, t1, t2, t3);
+  float b = (sLt - sL * sT * (1.0 / 16.0)) / max(den, 0.5);
+  float a = (sT - sL * b) * (1.0 / 16.0);
+  return (den > 0.7 ? vec3(a, a + b * lmax, b * b * den) : vec3(tmin, tmax, 0.0));
 }
 
 // One quad's weights as two half-rows: x = texels (0,0) (1,0), y = (0,1)
@@ -138,8 +140,8 @@ void main() {
   Quad c1 = load_quad(xs.zw, ys.xy); vec4 r1 = c1.r; vec4 g1 = c1.g; vec4 b1 = c1.b; vec4 a1 = c1.a;
   Quad c2 = load_quad(xs.xy, ys.zw); vec4 r2 = c2.r; vec4 g2 = c2.g; vec4 b2 = c2.b; vec4 a2 = c2.a;
   Quad c3 = load_quad(xs.zw, ys.zw); vec4 r3 = c3.r; vec4 g3 = c3.g; vec4 b3 = c3.b; vec4 a3 = c3.a;
-  bool opaque = min(min(a0, a1), min(a2, a3)) == vec4(1.0);
-  bool gray = opaque && r0 == g0 && r0 == b0 && r1 == g1 && r1 == b1 && r2 == g2 && r2 == b2 && r3 == g3 && r3 == b3;
+  bool opaque = all(equal(min(min(a0, a1), min(a2, a3)), vec4(1.0)));
+  bool gray = opaque && all(equal(r0, g0)) && all(equal(r0, b0)) && all(equal(r1, g1)) && all(equal(r1, b1)) && all(equal(r2, g2)) && all(equal(r2, b2)) && all(equal(r3, g3)) && all(equal(r3, b3));
 
   uint w0 = 0u; uint w1 = 0u; uint w2 = 0u; uint w3 = 0u;
 
@@ -190,25 +192,26 @@ void main() {
     vec2 A = vec2(vrg, vba) * nr;
     vec2 B = vec2(vrb, vga) * nr;
     vec2 C = vec2(vra, vgb) * nr;
-    // Diagonal of its square.
-    vec4 D2 = (D * D + A.xxyy * A.xxyy) + (B.xyxy * B.xyxy + C.xyyx * C.xyyx);
-    // Plane decision (see header): lam = variance on the best single line,
-    // lc[c] = on the best line with channel c removed.
-    float T = D.x + D.y + D.z + D.w;
+    // Which channel to split (see header), in f32: next to a full alpha step
+    // the variance of the colour is within f16's rounding error.
+    // D2 = diagonal of C²; lam = variance on the best single line; lc[c] = on
+    // the best line with channel c removed.
+    vec4 D1 = D; vec4 Af = A.xxyy; vec4 Bf = B.xyxy; vec4 Cf = C.xyyx;
+    vec4 D2 = (D1 * D1 + Af * Af) + (Bf * Bf + Cf * Cf);
+    float T = D1.x + D1.y + D1.z + D1.w;
     float S = D2.x + D2.y + D2.z + D2.w;
     float lam = 0.5 * (T + sqrt(max(2.0 * S - T * T, 0.0)));
-    vec4 Tc = vec4(T) - D;
-    vec4 Sc = (vec4(S) - 2.0 * D2) + D * D;
+    vec4 Tc = vec4(T) - D1;
+    vec4 Sc = (vec4(S) - 2.0 * D2) + D1 * D1;
     vec4 lc = 0.5 * (Tc + sqrt(max(2.0 * Sc - Tc * Tc, vec4(0.0))));
-    vec4 ex = lc + D;
+    vec4 ex = lc + D1;
     float em = max(max(ex.x, ex.y), max(ex.z, ex.w));
-    bool dual = em * 0.9375 - (opaque ? 0.02 : 0.35) * nr > lam * (opaque ? (224.0 / 225.0) : (48.0 / 49.0));
     uint ch = (ex.y == em ? 1u : 0u);
     ch = (ex.z == em ? 2u : ch);
     ch = (ex.w == em ? 3u : ch);
-    // one = one-hot mask of the split channel, 0 for a single plane.
-    vec4 one = (dual ? vec4(equal(uvec4(ch), uvec4(0u, 1u, 2u, 3u))) : vec4(0.0));
-    vec4 rest = vec4(1.0) - one;
+    // One-hot mask of the split channel.
+    vec4 hot = mix(vec4(0.0), vec4(1.0), equal(uvec4(ch), uvec4(0u, 1u, 2u, 3u)));
+    vec4 rest = vec4(1.0) - hot;
     // Axis of the remaining channels: their largest covariance column, then
     // two power steps. All are rescaled by that channel's variance, which
     // keeps a faint line next to a dominant split channel in f16's range.
@@ -220,23 +223,43 @@ void main() {
     v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
     v = v * inversesqrt(max(dot(v, v), 6.2e-5));
     v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
-    vec4 ax = v * inversesqrt(max(dot(v, v), 6.2e-5));
-    // Plane coordinates (t = first plane, s = split channel), then the refit.
-    vec4 t0 = (dr0 * ax.x + dg0 * ax.y) + (db0 * ax.z + da0 * ax.w);
-    vec4 t1 = (dr1 * ax.x + dg1 * ax.y) + (db1 * ax.z + da1 * ax.w);
-    vec4 t2 = (dr2 * ax.x + dg2 * ax.y) + (db2 * ax.z + da2 * ax.w);
-    vec4 t3 = (dr3 * ax.x + dg3 * ax.y) + (db3 * ax.z + da3 * ax.w);
-    vec4 s0 = (dr0 * one.x + dg0 * one.y) + (db0 * one.z + da0 * one.w);
-    vec4 s1 = (dr1 * one.x + dg1 * one.y) + (db1 * one.z + da1 * one.w);
-    vec4 s2 = (dr2 * one.x + dg2 * one.y) + (db2 * one.z + da2 * one.w);
-    vec4 s3 = (dr3 * one.x + dg3 * one.y) + (db3 * one.z + da3 * one.w);
+    vec4 rx = v * inversesqrt(max(dot(v, v), 6.2e-5));
+    // Plane coordinates: r = the other channels on their axis, s = the split one.
+    vec4 r_0 = (dr0 * rx.x + dg0 * rx.y) + (db0 * rx.z + da0 * rx.w);
+    vec4 r_1 = (dr1 * rx.x + dg1 * rx.y) + (db1 * rx.z + da1 * rx.w);
+    vec4 r_2 = (dr2 * rx.x + dg2 * rx.y) + (db2 * rx.z + da2 * rx.w);
+    vec4 r_3 = (dr3 * rx.x + dg3 * rx.y) + (db3 * rx.z + da3 * rx.w);
+    vec4 s0 = (dr0 * hot.x + dg0 * hot.y) + (db0 * hot.z + da0 * hot.w);
+    vec4 s1 = (dr1 * hot.x + dg1 * hot.y) + (db1 * hot.z + da1 * hot.w);
+    vec4 s2 = (dr2 * hot.x + dg2 * hot.y) + (db2 * hot.z + da2 * hot.w);
+    vec4 s3 = (dr3 * hot.x + dg3 * hot.y) + (db3 * hot.z + da3 * hot.w);
+    // Two planes, 4 levels each: refit both and see how much variance they explain.
+    vec3 et = refit(r_0, r_1, r_2, r_3, bmin(r_0, r_1, r_2, r_3), bmax(r_0, r_1, r_2, r_3), 3.0);
+    vec3 es = refit(s0, s1, s2, s3, bmin(s0, s1, s2, s3), bmax(s0, s1, s2, s3), 3.0);
+    bool dual = ((et.z + es.z - (opaque ? 0.025 : 0.25)) * nr) > lam * 1.001;
+    // One plane: the best line lies in the span of the two axes, along the
+    // top eigenvector (c, s) of their 2×2 covariance.
+    float crs = 2.0 * nr * ((dot(r_0, s0) + dot(r_1, s1)) + (dot(r_2, s2) + dot(r_3, s3)));
+    float vs = dot(D, hot);
+    float df = (em - vs) - vs;
+    float hy = sqrt(df * df + crs * crs);
+    vec2 ro = (df >= 0.0 ? vec2(hy + df + 1e-3, crs) : vec2(crs, hy - df));
+    vec2 cs = (dual ? vec2(1.0, 0.0) : ro * inversesqrt(max(dot(ro, ro), 6.2e-5)));
+    vec4 one = (dual ? hot : vec4(0.0));
+    vec4 ax = rx * cs.x + hot * cs.y;
+    vec4 t0 = r_0 * cs.x + s0 * cs.y;
+    vec4 t1 = r_1 * cs.x + s1 * cs.y;
+    vec4 t2 = r_2 * cs.x + s2 * cs.y;
+    vec4 t3 = r_3 * cs.x + s3 * cs.y;
     float tmin = bmin(t0, t1, t2, t3);
     float tmax = bmax(t0, t1, t2, t3);
-    bool small = opaque && !dual && tmax - tmin <= (18.0 * 16.0 / 255.0);
+    bool small = opaque && !dual && tmax - tmin <= 18.0 * 16.0 / 255.0;
     bool tri = small || !(opaque || dual); // 3-bit weights
     float lmax = (dual ? 3.0 : (tri ? 7.0 : 15.0));
-    vec2 et = refit(t0, t1, t2, t3, tmin, tmax, lmax);
-    vec2 es = refit(s0, s1, s2, s3, bmin(s0, s1, s2, s3), bmax(s0, s1, s2, s3), 3.0);
+    if (!dual) {
+      et = refit(t0, t1, t2, t3, tmin, tmax, lmax);
+      es = vec3(0.0);
+    }
     // End points in [0, 255], quantised one after the other (see header).
     vec4 mv = m * (255.0 / 16.0);
     vec4 axv = ax * (255.0 / 16.0);
@@ -246,7 +269,7 @@ void main() {
     vec4 x1 = clamp(mv + et.y * axv + es.y * onv - (q0.lev - x0) * 0.3, vec4(0.0), vec4(255.0));
     Quant q1 = quant(x1, dual, opaque, small);
     // Blue-contraction ordering on the decoded levels.
-    bvec4 sw = (q0.lev.x + q0.lev.y + q0.lev.z > q1.lev.x + q1.lev.y + q1.lev.z) ? equal(one, vec4(0.0)) : bvec4(false);
+    bvec4 sw = bvec4(vec4(equal(one, vec4(0.0))) * vec4(bvec4(q0.lev.x + q0.lev.y + q0.lev.z > q1.lev.x + q1.lev.y + q1.lev.z)));
     vec4 E0 = mix(q0.lev, q1.lev, sw);
     vec4 E1 = mix(q1.lev, q0.lev, sw);
     uvec4 I0 = uvec4(mix(q0.ise, q1.ise, sw));
@@ -292,7 +315,7 @@ void main() {
       uint nb = (dual ? 4u : 6u);
       uvec4 low = uvec4((dual ? 15u : 63u));
       uvec4 a = I0 & low; uvec4 b = I1 & low;
-      uvec4 da = I0 >> nb; uvec4 db = I1 >> nb;
+      uvec4 da = I0 >> uvec4(nb); uvec4 db = I1 >> uvec4(nb);
       uint t = trit_enc(da.x, db.x, da.y, db.y, da.z);
       uint u = trit_enc(db.z, da.w, db.w, 0u, 0u);
       if (dual) {

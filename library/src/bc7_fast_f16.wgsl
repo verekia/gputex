@@ -65,6 +65,9 @@
 //     combinations priced INCLUDING the alpha term, accept-if-better.
 //
 // An exhaustive oracle over modes 6/4/5 is 0.1–0.5 dB away on most content.
+// Refitting both planes first and comparing the variance they really explain
+// (what astc4x4_fast_f16.wgsl does, where it pays) gained 0.07 dB on average
+// here and 0.3 dB on cut-outs, for 11–19% more code: not adopted.
 // Mode 1 (two subsets) bought ~+1.3 dB on multi-modal content for up to 3×
 // the pass. The CPU reference decoder handles modes 1, 4 and 6 (bc7_ref.ts).
 //
