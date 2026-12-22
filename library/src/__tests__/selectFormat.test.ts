@@ -61,12 +61,14 @@ describe('selectFormat: ASTC path', () => {
     expect(sel.format).toBe(TextureFormat.ASTC_4x4)
   })
 
-  it('returns ASTC_4x4 with astcNormalRemap=true for normal hint', () => {
-    // ASTC has no 2-channel mode; the caller must apply a pre-swizzle.
-    // The flag makes that requirement visible instead of silently
-    // producing a degraded normal map.
+  it('returns linear ASTC_4x4 with astcNormalRemap=true for normal hint', () => {
+    // ASTC has no 2-channel mode; normal maps are stored as plain RGB. Never
+    // sRGB, although that is the default colour space: the sampler would
+    // gamma-decode the vectors.
+    const srgb = selectFormat(stubAdapter([WebGPUFeature.ASTC]), 'normal', { colorSpace: 'srgb' })
+    expect(srgb.format).toBe(TextureFormat.ASTC_4x4)
     const sel = selectFormat(stubAdapter([WebGPUFeature.ASTC]), 'normal')
-    expect(sel.format).toBe(TextureFormat.ASTC_4x4_SRGB)
+    expect(sel.format).toBe(TextureFormat.ASTC_4x4)
     expect(sel.encoderClass).toBe(ASTC4x4Encoder)
     expect(sel.astcNormalRemap).toBe(true)
   })

@@ -91,7 +91,7 @@ Only the red channel exists, so with Three.js's built-in materials use it for th
 
 ### Normal maps on mobile
 
-ASTC has no two-channel format, so on ASTC devices a `'normal'` texture stores X in the red channel and Y in the alpha channel. Check `result.astcNormalRemap` and read `.ra` instead of `.rg` in your shader when it's `true`.
+ASTC has no two-channel format, so on ASTC devices a `'normal'` texture keeps all three channels of your image. Read X and Y from `.rg` as you would on desktop; there is nothing to swizzle. `result.astcNormalRemap` is `true` on those devices, for code that packs X and Y differently before compressing.
 
 ## Tips
 
@@ -105,7 +105,7 @@ prewarmCompressTexture([{ hint: 'color', mipmaps: true }, { hint: 'normal' }])
 
 **Reuse your renderer's WebGPU device** with the `device` option to avoid creating a second one.
 
-**Prefer image files without an alpha channel** for opaque textures on mobile. When the file itself rules out transparency (JPEG, PNG saved as RGB, WebP without alpha), ASTC encoding takes a dedicated path with the same quality in less GPU time: 10–30% less for color maps and 25–60% less for grayscale maps on phone GPUs. An RGBA PNG takes the general path even if every pixel is opaque.
+**Prefer image files without an alpha channel** for opaque textures on mobile. When the file itself rules out transparency (JPEG, PNG saved as RGB, WebP without alpha), ASTC encoding takes a dedicated path with the same quality and less GPU work. An RGBA PNG takes the general path even if every pixel is opaque.
 
 ## Without Three.js
 

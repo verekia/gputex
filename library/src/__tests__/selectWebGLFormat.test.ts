@@ -54,9 +54,9 @@ describe('selectWebGLFormat: normal hint', () => {
     expect(sel.encoderClass).toBe(BC5WebGLEncoder)
   })
 
-  it('falls back to ASTC with astcNormalRemap=true when only ASTC is present', () => {
+  it('falls back to linear ASTC with astcNormalRemap=true when only ASTC is present', () => {
     const sel = selectWebGLFormat(caps({ astc: true }), 'normal')
-    expect(sel.format).toBe(TextureFormat.ASTC_4x4_SRGB)
+    expect(sel.format).toBe(TextureFormat.ASTC_4x4)
     expect(sel.encoderClass).toBe(ASTC4x4WebGLEncoder)
     expect(sel.astcNormalRemap).toBe(true)
   })
