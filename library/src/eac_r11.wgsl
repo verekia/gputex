@@ -1,272 +1,214 @@
-// EAC R11 (unsigned) compute shader encoder — f32 module.
+// EAC R11 (unsigned) compute shader encoder — f32 fallback for devices
+// without shader-f16.
 //
-// Each invocation encodes one 4x4 block of the source's R channel into an
-// 8-byte EAC R11 block (2 x u32 in the destination storage buffer). The
-// mobile-side analogue of BC4: 4 bpp, one channel, 11-bit reconstruction.
-//
-// Block layout (big-endian bit order):
-//   byte 0     : base codeword
-//   byte 1     : multiplier (high nibble) | modifier table (low nibble)
-//   bytes 2..7 : 16 × 3-bit modifier indices, pixel 0 in the TOP three
-//                bits; pixels are COLUMN-major (pixel = x·4 + y)
-// Decode, in 11-bit units: clamp(base·8 + 4 + modifier·M, 0, 2047) with
-// M = multiplier·8, or 1 when the multiplier is 0; the sampler returns
-// value/2047. Every table is symmetric about −½: its eight modifiers are
-// −½ ± (p + ½) for the four positive entries p, so the palette is a centre
-// C = base·8 + 4 − M/2 plus/minus four magnitudes (2p + 1)·M/2.
-//
-// Algorithm — everything in EXACT 11-bit integer (or half-integer)
-// arithmetic, so the f16 module, the WebGL port and the CPU reference
-// (eac_r11_ref.ts) agree byte for byte:
-//   • TARGETS: each texel's 8-bit value v maps to T = round(v·2047/255)
-//     (0 → 0 and 255 → 2047 exactly), held relative to the block minimum.
-//   • CANDIDATES: the block's 8-bit span and its shape index a 164-entry
-//     table of two (modifier table, multiplier rule) picks. The shape is the
-//     mean distance of the texels from the mid-range, as a fraction of the
-//     half-span, in four buckets: low for blocks that sit near their middle
-//     (tables with tight inner steps win), high for two-level blocks (tables
-//     with their steps at the ends win). The multiplier rule is
-//     round(half-span / largest magnitude) — the table just covers the
-//     block — or that plus one, or multiplier 0 (1/8-step precision, for
-//     spans of a few levels). The table was fitted offline, per cell, on
-//     roughness / AO / displacement / mask / normal-channel textures (best
-//     pair on this encoder's own policy, every texture weighted alike).
-//   • SCORE: each candidate is scored with the palette centre on the block's
-//     mid-range: per texel, the magnitude whose threshold interval holds its
-//     distance from the centre (thresholds are the midpoints of neighbouring
-//     magnitudes; the outermost magnitude is clamped to the [0, 2047] range
-//     on each side). The pass sums the squared residuals E and the SIGNED
-//     residuals S.
-//   • BASE: S / 16 is the mean residual, so stepping the base by
-//     round(S / 128) zeroes it, and with the texels' magnitudes unchanged
-//     that leaves an error of E − 16·step·S + 1024·step². The candidate with
-//     the lower predicted error wins, at its stepped base — the phase of the
-//     palette against the data is fitted without scoring any other base.
-//   • INDICES: against the final palette, with every magnitude clamped to
-//     [0, 2047] on the texel's side (so texels at 0 or 255 are matched
-//     exactly by an over-reaching palette: masks keep true black and white),
-//     a texel's index is the number of thresholds below its distance. The
-//     3-bit indices are packed as float fields Σ i·8^k (exact below 2^24),
-//     one 24-bit word per pair of columns.
-// Two scores + one index pass per block, each four vec4 steps. Measured
-// over 17 textures (mean PSNR): a third pick is +0.3 dB for +24% GPU time;
-// one pick is −0.8 dB; scoring on half the texels −0.3 dB.
+// Same text as eac_r11_fast_f16.wgsl with `h` aliased to f32: keep the two in
+// step. The block layout, the algorithm and the measurements are documented
+// there. webgl/glsl/eac_r11.frag.glsl is the GLSL port of this file and
+// eac_r11_ref.ts the CPU mirror; all four agree byte for byte.
 
-struct Params {
-  blocks_x: u32,
-  blocks_y: u32,
-  width:    u32,
-  height:   u32,
-  y0:       u32, // first block row of this dispatch (row-band encodes)
-};
+alias h = f32;
+alias h2 = vec2<f32>;
+alias h3 = vec3<f32>;
+alias h4 = vec4<f32>;
 
+struct Params { blocks_x: u32, blocks_y: u32, width: u32, height: u32, y0: u32, };
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
-@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<vec2<u32>>;
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var smp: sampler;
 
-// 2p + 1 for the four positive modifiers p of each table.
-const QV = array<vec4<f32>, 16>(
-  vec4<f32>(5.0, 11.0, 17.0, 29.0), vec4<f32>(5.0, 13.0, 19.0, 25.0),
-  vec4<f32>(3.0, 9.0, 15.0, 25.0),  vec4<f32>(3.0, 7.0, 11.0, 25.0),
-  vec4<f32>(5.0, 11.0, 15.0, 23.0), vec4<f32>(5.0, 13.0, 17.0, 21.0),
-  vec4<f32>(7.0, 13.0, 15.0, 21.0), vec4<f32>(5.0, 9.0, 15.0, 21.0),
-  vec4<f32>(3.0, 11.0, 15.0, 19.0), vec4<f32>(3.0, 9.0, 15.0, 19.0),
-  vec4<f32>(3.0, 7.0, 15.0, 19.0),  vec4<f32>(3.0, 9.0, 13.0, 19.0),
-  vec4<f32>(5.0, 7.0, 13.0, 19.0),  vec4<f32>(1.0, 3.0, 5.0, 19.0),
-  vec4<f32>(7.0, 11.0, 15.0, 17.0), vec4<f32>(5.0, 9.0, 13.0, 17.0));
-// Per table, with q0..q3 the row above: the two inner thresholds
-// (q0 + q1) / 2 and (q1 + q2) / 2, then 4·q3 + ½ and 1 / (8·q3) for the
-// covering-multiplier rule.
-const QT = array<vec4<f32>, 16>(
-  vec4<f32>(8.0, 14.0, 116.5, 1.0 / 232.0), vec4<f32>(9.0, 16.0, 100.5, 1.0 / 200.0),
-  vec4<f32>(6.0, 12.0, 100.5, 1.0 / 200.0), vec4<f32>(5.0, 9.0, 100.5, 1.0 / 200.0),
-  vec4<f32>(8.0, 13.0, 92.5, 1.0 / 184.0), vec4<f32>(9.0, 15.0, 84.5, 1.0 / 168.0),
-  vec4<f32>(10.0, 14.0, 84.5, 1.0 / 168.0), vec4<f32>(7.0, 12.0, 84.5, 1.0 / 168.0),
-  vec4<f32>(7.0, 13.0, 76.5, 1.0 / 152.0), vec4<f32>(6.0, 12.0, 76.5, 1.0 / 152.0),
-  vec4<f32>(5.0, 11.0, 76.5, 1.0 / 152.0), vec4<f32>(6.0, 11.0, 76.5, 1.0 / 152.0),
-  vec4<f32>(6.0, 10.0, 76.5, 1.0 / 152.0), vec4<f32>(2.0, 4.0, 76.5, 1.0 / 152.0),
-  vec4<f32>(9.0, 13.0, 68.5, 1.0 / 136.0), vec4<f32>(7.0, 11.0, 68.5, 1.0 / 136.0));
+// Float -> u32 for exact integers in [0, 2^23): x + 2^23 holds x in its
+// mantissa, so bitcast(x + MAGIC) ^ MAGIC_BITS == x. WGSL's u32(float) is a
+// SATURATING conversion (compares + selects around the convert).
+const MAGIC = 8388608.0;
+const MAGIC_BITS = 0x4B000000u;
+fn fu(x: f32) -> u32 { return bitcast<u32>(x + MAGIC) ^ MAGIC_BITS; }
 
-// (Span, shape) → two candidates, 6 bits each (low first): table in bits
-// 0..3, rule in bits 4..5 (0 = covering multiplier, 1 = that + 1,
-// 2 = multiplier 0). Index = span bucket · 4 + shape bucket; span bucket =
-// the 8-bit span below 32, then 8 sub-buckets per octave of span, 40 for
-// full-range blocks (span 255: both black and white).
+// 2p + 1 for the four positive modifiers p of each table, one per byte,
+// smallest first.
+const Q = array<u32, 16>(
+  0x1d110b05u, 0x19130d05u, 0x190f0903u, 0x190b0703u, 0x170f0b05u, 0x15110d05u, 0x150f0d07u, 0x150f0905u,
+  0x130f0b03u, 0x130f0903u, 0x130f0703u, 0x130d0903u, 0x130d0705u, 0x13050301u, 0x110f0b07u, 0x110d0905u);
+
+// (Span, shape) → three picks of 9 bits, low first: table in bits 0..3, rule
+// in bits 4..5 (0..2 = covering multiplier − 1, + 0, + 1; 3 = multiplier 0),
+// phase code k in bits 6..8 (the centre starts (3k − 9) / 2 half-multipliers
+// off the mid-range). Index = span bucket · 4 + shape bucket.
 const LUT = array<u32, 164>(
-  0xb63u, 0xb63u, 0xb63u, 0xb63u, 0xae8u, 0xae8u, 0xae8u, 0xae8u, 0xae4u, 0xae4u,
-  0x92bu, 0x969u, 0x360u, 0x360u, 0x84du, 0x360u, 0x80du, 0x360u, 0x360u, 0x360u,
-  0x80du, 0x80du, 0x360u, 0x340u, 0x342u, 0x342u, 0x74du, 0x74du, 0x74du, 0x74du,
-  0x0cdu, 0x303u, 0x35du, 0x35du, 0x0ddu, 0x74cu, 0x0ddu, 0x0ddu, 0x2ddu, 0x09du,
-  0x743u, 0x743u, 0x743u, 0x743u, 0x0ddu, 0x0ddu, 0x0ddu, 0x743u, 0x743u, 0x743u,
-  0x743u, 0x0cfu, 0x2c3u, 0x2c3u, 0x0cbu, 0x2cfu, 0x2cau, 0x2cau, 0x2cfu, 0x3ceu,
-  0x24au, 0x24au, 0x3c9u, 0x3c6u, 0x34bu, 0x289u, 0x3c9u, 0x3ceu, 0x348u, 0x2cau,
-  0x24fu, 0x38fu, 0x34bu, 0x2cau, 0x24fu, 0x388u, 0x344u, 0x28bu, 0x24bu, 0x308u,
-  0x34au, 0x2cdu, 0x2cau, 0x202u, 0x340u, 0x28bu, 0x2c7u, 0x1c5u, 0x2c7u, 0x2c7u,
-  0x2c7u, 0x141u, 0x1c2u, 0x1c2u, 0x147u, 0x144u, 0x084u, 0x084u, 0x081u, 0x044u,
-  0x0c2u, 0x0c2u, 0x081u, 0x7c1u, 0x0c2u, 0x0c2u, 0x042u, 0x081u, 0x0c2u, 0x0c2u,
-  0x042u, 0x05bu, 0x080u, 0x080u, 0x081u, 0x04fu, 0x002u, 0x002u, 0x040u, 0x38fu,
-  0x080u, 0x080u, 0x040u, 0x00eu, 0x002u, 0x002u, 0x200u, 0x00eu, 0x080u, 0x080u,
-  0x3c9u, 0x385u, 0x2c2u, 0x2c2u, 0x089u, 0x20eu, 0x08bu, 0x08bu, 0x1c9u, 0x14eu,
-  0x084u, 0x084u, 0x207u, 0x10eu, 0x042u, 0x042u, 0x081u, 0x28eu, 0x042u, 0x042u,
-  0x042u, 0x14eu, 0x08bu, 0x08bu, 0x2c9u, 0x389u, 0x009u, 0x009u, 0x009u, 0x14eu,
-  0x655u, 0x655u, 0x655u, 0x655u);
+  0x301e6fdu, 0x301e6fdu, 0x4c39839u, 0x4c39839u, 0x3356f3bu, 0x3d19b3bu, 0x335f6f4u, 0x5c19a39u,
+  0x3c59b3bu, 0x3c59afbu, 0x4ed9ab2u, 0x0e19ab1u, 0x4c19abbu, 0x3c59b30u, 0x3c59b30u, 0x4c59ab0u,
+  0x4c59af0u, 0x5cd9ab0u, 0x0c3e0cdu, 0x4c560cdu, 0x23660cdu, 0x23660cdu, 0x23660cdu, 0x23560cdu,
+  0x3c11acdu, 0x3b51acdu, 0x4351acdu, 0x30ddacdu, 0x4b55acdu, 0x2b65acdu, 0x30ddacdu, 0x2b59b83u,
+  0x4b59aedu, 0x2b65aedu, 0x4b55a83u, 0x62586edu, 0x2b586edu, 0x10d86edu, 0x10d86edu, 0x32d86edu,
+  0x3b696cbu, 0x3b716c3u, 0x22d96c3u, 0x3b51ecbu, 0x62d864bu, 0x32c978bu, 0x43d978bu, 0x32d9f4bu,
+  0x22c174bu, 0x32a164bu, 0x02d9f4bu, 0x3259f4bu, 0x335964bu, 0x22e92c9u, 0x32d9509u, 0x32a10c9u,
+  0x0099acbu, 0x60804c9u, 0x3318ec9u, 0x21404c9u, 0x2099702u, 0x6098402u, 0x00882c7u, 0x31d8a81u,
+  0x50980c2u, 0x30d82c2u, 0x31184c1u, 0x30b00c1u, 0x16d84c0u, 0x56d84c0u, 0x47d82c0u, 0x47d825eu,
+  0x5a536c0u, 0x055805bu, 0x301bf5bu, 0x364b6dfu, 0x1a6369bu, 0x1a532dbu, 0x36cb2d9u, 0x461bcd9u,
+  0x269a8dbu, 0x369aadbu, 0x355aed9u, 0x35db2d5u, 0x36da8d2u, 0x34b24d4u, 0x354a2d7u, 0x545aa9fu,
+  0x165a8d2u, 0x16da2d2u, 0x351a35bu, 0x351bcd1u, 0x26632d2u, 0x46532d2u, 0x465a299u, 0x379a319u,
+  0x34a3299u, 0x265a0d9u, 0x265a0d9u, 0x369aad8u, 0x269a4dbu, 0x3513319u, 0x35132d7u, 0x351ab51u,
+  0x37632d2u, 0x351b2d2u, 0x37da4d9u, 0x461bcd1u, 0x341bad2u, 0x341b2d2u, 0x37cd2d9u, 0x341bcd5u,
+  0x341bad2u, 0x269a0dbu, 0x35d32d8u, 0x341bd18u, 0x341bad2u, 0x361aed2u, 0x245a6d9u, 0x345b4deu,
+  0x465bad2u, 0x34db2d2u, 0x35da4d9u, 0x365bcd7u, 0x36dbad2u, 0x375a4d9u, 0x25ed6d9u, 0x255bcd9u,
+  0x365bad2u, 0x375b2d2u, 0x349b2d1u, 0x379b2d1u, 0x365bad2u, 0x375b2d2u, 0x5ad92d9u, 0x355aed9u,
+  0x365bad2u, 0x309b6d2u, 0x34996d9u, 0x355a8d9u, 0x365bad2u, 0x375b2d2u, 0x465b691u, 0x364ccd2u,
+  0x36dbad2u, 0x375b2d2u, 0x329a2d9u, 0x4b9b261u, 0x4a5bad2u, 0x375b2d2u, 0x325a4d9u, 0x349aad9u,
+  0x309bad2u, 0x375b2d2u, 0x24992d9u, 0x455bcd9u, 0x309bad2u, 0x375b2d2u, 0x341a4d9u, 0x349b2dfu,
+  0x549bad2u, 0x3b5b2d2u, 0x37da4d9u, 0x349a0d1u);
 
-// Edge blocks: one quad's R from four clamped texel loads, in gather order
-// (x=(0,1) y=(1,1) z=(1,0) w=(0,0)).
-fn load_quad(qo: vec2<i32>, mx: vec2<i32>) -> vec4<f32> {
-  return vec4<f32>(
-    textureLoad(src_tex, min(qo + vec2<i32>(0, 1), mx), 0).r,
-    textureLoad(src_tex, min(qo + vec2<i32>(1, 1), mx), 0).r,
-    textureLoad(src_tex, min(qo + vec2<i32>(1, 0), mx), 0).r,
-    textureLoad(src_tex, min(qo, mx), 0).r);
+// Magnitudes of a table in half-multipliers.
+fn magnitudes(tab: u32) -> h4 {
+  return h4((vec4<u32>(Q[tab]) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(255u));
 }
 
-// Index weights 8^k for the big-endian, column-major index field. Quads 0
-// and 1 hold rows 0..1 of their two columns, quads 2 and 3 rows 2..3
-// (gather order x,y,z,w = (0,1),(1,1),(1,0),(0,0)).
-const WA = vec4<f32>(262144.0, 64.0, 512.0, 2097152.0);
-const WB = vec4<f32>(4096.0, 1.0, 8.0, 32768.0);
+// Signed residuals of four texels: how far beyond their magnitude they are,
+// along the axis.
+fn residuals(t: h4, c: h, m: h4, th: h3) -> h4 {
+  let d = t - c;
+  let a = abs(d);
+  var s = select(h4(m.x), h4(m.y), a > h4(th.x));
+  s = select(s, h4(m.z), a > h4(th.y));
+  s = select(s, h4(m.w), a > h4(th.z));
+  let r = a - s;
+  return select(-r, r, d >= h4(0.0));
+}
+
+// Targets relative to the block minimum, that minimum, and the span.
+struct Block { t0: h4, t1: h4, t2: h4, t3: h4, low: f32, span: f32 };
+
+// One scored pick: predicted error, table, multiplier and stepped base.
+struct Pick { err: f32, tab: u32, mul: f32, base: f32 };
+fn try_pick(b: Block, c: u32) -> Pick {
+  let tab = c & 15u;
+  let rule = (c >> 4u) & 3u;
+  let q = magnitudes(tab);
+  // round(span / 8q) with the ties (which are up) nudged off the boundary:
+  // no input is within 0.002 of one otherwise.
+  let cover = max(floor(b.span / (8.0 * f32(q.w)) + 0.501), 1.0);
+  let fine = rule == 3u;
+  let mul = select(clamp(cover + f32(rule) - 1.0, 1.0, 15.0), 0.0, fine);
+  let half_m = select(4.0 * mul, 0.5, fine);
+  let start = 2.0 * b.low + b.span + half_m * (3.0 * f32((c >> 6u) & 7u) - 7.0);
+  let base = clamp(floor(start * 0.0625), 0.0, 255.0);
+  let cen = h(8.0 * base + 4.0 - half_m - b.low);
+  let m = q * h(half_m);
+  let th = (m.xyz + m.yzw) * h(0.5);
+  let r0 = residuals(b.t0, cen, m, th);
+  let r1 = residuals(b.t1, cen, m, th);
+  let r2 = residuals(b.t2, cen, m, th);
+  let r3 = residuals(b.t3, cen, m, th);
+  let e0 = vec4<f32>(r0);
+  let e1 = vec4<f32>(r1);
+  let e2 = vec4<f32>(r2);
+  let e3 = vec4<f32>(r3);
+  let e = (dot(e0, e0) + dot(e1, e1)) + (dot(e2, e2) + dot(e3, e3));
+  let s4 = vec4<f32>((r0 + r1) + (r2 + r3));
+  let s = (s4.x + s4.y) + (s4.z + s4.w);
+  // Base step that zeroes the mean residual, and the error it predicts.
+  let stepped = clamp(base + floor((s + 64.0) * 0.0078125), 0.0, 255.0);
+  let db = stepped - base;
+  return Pick(e - 16.0 * db * s + 1024.0 * db * db, tab, mul, stepped);
+}
+fn better(p: Pick, q: Pick) -> Pick {
+  let c = q.err < p.err;
+  return Pick(select(p.err, q.err, c), select(p.tab, q.tab, c), select(p.mul, q.mul, c), select(p.base, q.base, c));
+}
+
+// Wire indices of one quad, as two pairs of vertical neighbours (upper · 8 +
+// lower): the left column, then the right one. Negative side: 0..3, positive
+// side: 4..7, counting outwards. up / down = the outermost threshold per side.
+fn indices(t: h4, c: h, th: h2, up: h, down: h) -> h2 {
+  let d = t - c;
+  let a = abs(d);
+  let pos = d >= h4(0.0);
+  var i = select(h4(0.0), h4(1.0), a > h4(th.x));
+  i = select(i, h4(2.0), a > h4(th.y));
+  i = select(i, h4(3.0), a > select(h4(down), h4(up), pos)) + select(h4(0.0), h4(4.0), pos);
+  return i.wz * h(8.0) + i.xy;
+}
+
+// Edge blocks: one quad's R from four clamped texel loads, in gather order.
+fn load_quad(p: vec2<i32>, mx: vec2<i32>) -> vec4<f32> {
+  return vec4<f32>(textureLoad(src_tex, min(p + vec2<i32>(0, 1), mx), 0).r,
+                   textureLoad(src_tex, min(p + vec2<i32>(1, 1), mx), 0).r,
+                   textureLoad(src_tex, min(p + vec2<i32>(1, 0), mx), 0).r,
+                   textureLoad(src_tex, min(p, mx), 0).r);
+}
 
 @compute @workgroup_size(8, 8, 1)
 fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
   // Row-band encodes dispatch a slice of the block grid starting at row y0.
   let gid = vec3<u32>(gid_raw.x, gid_raw.y + params.y0, gid_raw.z);
-  if (gid.x >= params.blocks_x || gid.y >= params.blocks_y) {
-    return;
-  }
+  if (gid.x >= params.blocks_x || gid.y >= params.blocks_y) { return; }
   let bi = gid.y * params.blocks_x + gid.x;
   let org = vec2<i32>(i32(gid.x) * 4, i32(gid.y) * 4);
 
-  // Load 4×4 R as quad-major vec4s in gather order, straight to 11-bit
-  // targets: round(v·2047/255) = floor(unorm·2047 + ½) (the nearest a
-  // product gets to a rounding boundary is 0.002, far above f32 error).
-  var u: array<vec4<f32>, 4>;
+  // R as four 2×2 quads (0 = top left, 1 = top right, 2 = bottom left, 3 =
+  // bottom right), components in gather order: x = (0,1), y = (1,1),
+  // z = (1,0), w = (0,0). Interior blocks gather between each quad's texel
+  // centres, normalised by the PHYSICAL (padded) texture size; blocks
+  // straddling the source edge clamp instead.
+  var v0: vec4<f32>; var v1: vec4<f32>; var v2: vec4<f32>; var v3: vec4<f32>;
   if (u32(org.x) + 4u <= params.width && u32(org.y) + 4u <= params.height) {
-    let cc = (vec2<f32>(org) + 1.0) / vec2<f32>(textureDimensions(src_tex));
-    u[0] = floor(textureGather(0, src_tex, smp, cc) * 2047.0 + 0.5);
-    u[1] = floor(textureGather(0, src_tex, smp, cc, vec2<i32>(2, 0)) * 2047.0 + 0.5);
-    u[2] = floor(textureGather(0, src_tex, smp, cc, vec2<i32>(0, 2)) * 2047.0 + 0.5);
-    u[3] = floor(textureGather(0, src_tex, smp, cc, vec2<i32>(2, 2)) * 2047.0 + 0.5);
+    let uv = (vec2<f32>(org) + 1.0) / vec2<f32>(textureDimensions(src_tex));
+    v0 = textureGather(0, src_tex, smp, uv);
+    v1 = textureGather(0, src_tex, smp, uv, vec2<i32>(2, 0));
+    v2 = textureGather(0, src_tex, smp, uv, vec2<i32>(0, 2));
+    v3 = textureGather(0, src_tex, smp, uv, vec2<i32>(2, 2));
   } else {
-    let mx = vec2<i32>(i32(params.width) - 1, i32(params.height) - 1);
-    u[0] = floor(load_quad(org + vec2<i32>(0, 0), mx) * 2047.0 + 0.5);
-    u[1] = floor(load_quad(org + vec2<i32>(2, 0), mx) * 2047.0 + 0.5);
-    u[2] = floor(load_quad(org + vec2<i32>(0, 2), mx) * 2047.0 + 0.5);
-    u[3] = floor(load_quad(org + vec2<i32>(2, 2), mx) * 2047.0 + 0.5);
+    let last = vec2<i32>(i32(params.width) - 1, i32(params.height) - 1);
+    v0 = load_quad(org, last);
+    v1 = load_quad(org + vec2<i32>(2, 0), last);
+    v2 = load_quad(org + vec2<i32>(0, 2), last);
+    v3 = load_quad(org + vec2<i32>(2, 2), last);
   }
-  let mn = min(min(u[0], u[1]), min(u[2], u[3]));
-  let mxv = max(max(u[0], u[1]), max(u[2], u[3]));
-  let tmin = min(min(mn.x, mn.y), min(mn.z, mn.w));
-  let tmax = max(max(mxv.x, mxv.y), max(mxv.z, mxv.w));
-  // Targets relative to the block minimum.
-  u[0] = u[0] - tmin;
-  u[1] = u[1] - tmin;
-  u[2] = u[2] - tmin;
-  u[3] = u[3] - tmin;
 
-  let h2f = tmax - tmin;        // twice the half-span
-  let mid2f = tmin + tmax;      // twice the mid-range
-  // 8-bit span (T is monotone in v, and v = round(T·255/2047)).
-  let s8 = u32(floor(tmax * (255.0 / 2047.0) + 0.5) - floor(tmin * (255.0 / 2047.0) + 0.5));
-  let sub = (s8 >> (2u + u32(s8 >= 64u) + u32(s8 >= 128u))) & 7u;
-  // Shape bucket: floor(4 · Σ|2T − (min + max)| / (16 · span + 1)), as
-  // three exact comparisons.
-  let f4 = abs(u[0] + u[0] - h2f) + abs(u[1] + u[1] - h2f) + abs(u[2] + u[2] - h2f) + abs(u[3] + u[3] - h2f);
-  let fx = 4.0 * (f4.x + f4.y + f4.z + f4.w);
-  let fd = 16.0 * h2f + 1.0;
-  let fb = u32(fx >= fd) + u32(fx >= 2.0 * fd) + u32(fx >= 3.0 * fd);
-  let lut = LUT[select(select(32u + sub, s8, s8 < 32u), 40u, s8 == 255u) * 4u + fb];
+  // round(v·2047/255) = floor(unorm·2047 + ½): the nearest a product gets to
+  // a rounding boundary is 0.002, far above f32 error.
+  let u0 = floor(v0 * 2047.0 + 0.5);
+  let u1 = floor(v1 * 2047.0 + 0.5);
+  let u2 = floor(v2 * 2047.0 + 0.5);
+  let u3 = floor(v3 * 2047.0 + 0.5);
+  let mn = min(min(u0, u1), min(u2, u3));
+  let mx = max(max(u0, u1), max(u2, u3));
+  let low = min(min(mn.x, mn.y), min(mn.z, mn.w));
+  let span = max(max(mx.x, mx.y), max(mx.z, mx.w)) - low;
+  let b = Block(h4(u0 - low), h4(u1 - low), h4(u2 - low), h4(u3 - low), low, span);
 
-  var best = 3.0e38;
-  var bt = 0u; var bmf = 0.0; var bbf = 0.0;   // best table / multiplier / base
-  for (var k: u32 = 0u; k < 2u; k = k + 1u) {
-    let c = (lut >> (6u * k)) & 63u;
-    let tab = c & 15u;
-    let rule = c >> 4u;
-    let qv = QV[tab];
-    let qt = QT[tab];
-    // Covering multiplier floor((h2 + 4·q3) / (8·q3)); the extra ½ keeps the
-    // product off integer boundaries, so the floor is exact.
-    var mulf = clamp(floor((h2f + qt.z) * qt.w), 1.0, 15.0);
-    mulf = select(mulf, min(mulf + 1.0, 15.0), rule == 1u);
-    let fine = rule == 2u;
-    let half_m = select(4.0 * mulf, 0.5, fine);
-    let basf = min(floor((mid2f + 2.0 * half_m) * 0.0625), 255.0);
-    let cr = 8.0 * basf + 4.0 - half_m - tmin;   // centre, relative
-    let mf = qv * half_m;
-    // Outermost magnitude and its threshold, clamped per side (+, −). With a
-    // multiplier the distances are integers, so a half-integer threshold is
-    // floored: the same comparison, and exact in f16 at any magnitude.
-    let m3f = min(vec2<f32>(mf.w), vec2<f32>(2047.0 - tmin - cr, cr + tmin));
-    let t2r = (vec2<f32>(mf.z) + m3f) * 0.5;
-    let t2f = select(floor(t2r), t2r, vec2<bool>(fine));
-    let t01 = qt.xy * half_m;
-    let m0 = vec4<f32>(mf.x);
-    let m1 = vec4<f32>(mf.y);
-    let m2 = vec4<f32>(mf.z);
-    let m3p = vec4<f32>(m3f.x);
-    let m3n = vec4<f32>(m3f.y);
-    let t0 = vec4<f32>(t01.x);
-    let t1 = vec4<f32>(t01.y);
-    let t2p = vec4<f32>(t2f.x);
-    let t2n = vec4<f32>(t2f.y);
-    var ev = vec4<f32>(0.0);
-    var sv = vec4<f32>(0.0);
-    for (var q: u32 = 0u; q < 4u; q = q + 1u) {
-      let d = u[q] - cr;
-      let a = abs(d);
-      let pos = d >= vec4<f32>(0.0);
-      var ms = select(m0, m1, a > t0);
-      ms = select(ms, m2, a > t1);
-      ms = select(ms, select(m3n, m3p, pos), a > select(t2n, t2p, pos));
-      let rh = a - ms;
-      let rf = select(-rh, rh, pos);
-      ev = ev + rf * rf;
-      sv = sv + rf;
-    }
-    let e = ev.x + ev.y + ev.z + ev.w;
-    let s = sv.x + sv.y + sv.z + sv.w;
-    // Base step that zeroes the mean residual, and the error it predicts.
-    let nb = clamp(basf + floor((s + 64.0) * 0.0078125), 0.0, 255.0);
-    let db = nb - basf;
-    let ep = e - 16.0 * db * s + 1024.0 * db * db;
-    if (ep < best) { best = ep; bt = tab; bmf = select(mulf, 0.0, fine); bbf = nb; }
-  }
-  let bm = u32(bmf);
-  let bb = u32(bbf);
+  // Shape: floor(4 · Σ|T − mid| / (8 · span + ½)). The quotient is never
+  // within 1e-5 of an integer, so the division's rounding cannot matter.
+  let half_span = h(span * 0.5);
+  let f = vec4<f32>(abs(b.t0 - half_span) + abs(b.t1 - half_span)) + vec4<f32>(abs(b.t2 - half_span) + abs(b.t3 - half_span));
+  let shape = fu(floor(8.0 * ((f.x + f.y) + (f.z + f.w)) / (16.0 * span + 1.0)));
+  let bucket = (bitcast<u32>(floor(span * (255.0 / 2047.0) + 0.5) + 8.0) >> 20u) - 1040u;
+  let lut = LUT[bucket * 4u + shape];
+  let p = better(better(try_pick(b, lut & 511u), try_pick(b, (lut >> 9u) & 511u)), try_pick(b, lut >> 18u));
 
-  // Index pass against the final (table, multiplier, base): the number of
-  // thresholds below the texel's distance, with all four magnitudes clamped
-  // to the [0, 2047] range on its side.
-  let fine = bm == 0u;
-  let half_m = select(4.0 * bmf, 0.5, fine);
-  let cr = 8.0 * bbf + 4.0 - half_m - tmin;
-  let mf = QV[bt] * half_m;
-  let np = min(mf, vec4<f32>(2047.0 - tmin - cr));
-  let nn = min(mf, vec4<f32>(cr + tmin));
-  let tpr = (np.xyz + np.yzw) * 0.5;
-  let tnr = (nn.xyz + nn.yzw) * 0.5;
-  let tp = select(floor(tpr), tpr, vec3<bool>(fine));
-  let tn = select(floor(tnr), tnr, vec3<bool>(fine));
-  var pk = vec2<f32>(0.0);   // (columns 0..1, columns 2..3) index words
-  for (var q: u32 = 0u; q < 4u; q = q + 1u) {
-    let d = u[q] - cr;
-    let a = abs(d);
-    let pos = d >= vec4<f32>(0.0);
-    let i = select(vec4<f32>(0.0), vec4<f32>(4.0), pos)
-      + select(vec4<f32>(0.0), vec4<f32>(1.0), a > select(vec4<f32>(tn.x), vec4<f32>(tp.x), pos))
-      + select(vec4<f32>(0.0), vec4<f32>(1.0), a > select(vec4<f32>(tn.y), vec4<f32>(tp.y), pos))
-      + select(vec4<f32>(0.0), vec4<f32>(1.0), a > select(vec4<f32>(tn.z), vec4<f32>(tp.z), pos));
-    let p = dot(i, select(WA, WB, q >= 2u));
-    let lo = (q & 1u) == 1u;
-    pk = pk + vec2<f32>(select(p, 0.0, lo), select(0.0, p, lo));
-  }
-  let hi24 = u32(pk.x);
-  let lo24 = u32(pk.y);
+  // The index pass.
+  let fine = p.mul == 0.0;
+  let half_m = select(4.0 * p.mul, 0.5, fine);
+  let centre = 8.0 * p.base + 4.0 - half_m;
+  let m = magnitudes(p.tab) * h(half_m);
+  let th = (m.xy + m.yz) * h(0.5);
+  // Distances are integers unless the multiplier is 0, so a half-integer
+  // threshold can be floored, which keeps it exact in f16.
+  let outer = min(vec2<f32>(f32(m.w)), vec2<f32>(2047.0 - centre, centre));
+  let raw = (f32(m.z) + outer) * 0.5;
+  let end = select(floor(raw), raw, fine);
+  let cen = h(centre - low);
+  let i0 = indices(b.t0, cen, th, h(end.x), h(end.y));
+  let i1 = indices(b.t1, cen, th, h(end.x), h(end.y));
+  let i2 = indices(b.t2, cen, th, h(end.x), h(end.y));
+  let i3 = indices(b.t3, cen, th, h(end.x), h(end.y));
+  // Two columns are 24 bits, first pixel on top: exact in f32.
+  let weights = vec4<f32>(262144.0, 64.0, 4096.0, 1.0);
+  let left = u32(dot(vec4<f32>(h4(i0, i2)), weights));
+  let right = u32(dot(vec4<f32>(h4(i1, i3)), weights));
 
-  // Bytes 0..7 as two little-endian u32s.
-  let o = bi * 2u;
-  dst[o] = bb | (((bm << 4u) | bt) << 8u) | ((hi24 >> 16u) << 16u) | (((hi24 >> 8u) & 255u) << 24u);
-  dst[o + 1u] = (hi24 & 255u) | ((lo24 >> 16u) << 8u) | (((lo24 >> 8u) & 255u) << 16u) | ((lo24 & 255u) << 24u);
+  // Bytes 0..7 as two little-endian words.
+  let head = fu(p.base) | (p.tab << 8u) | (fu(p.mul) << 12u);
+  let lo = head | (left & 0xff0000u) | ((left & 0xff00u) << 16u);
+  let hi = (left & 255u) | ((right >> 8u) & 0xff00u) | ((right << 8u) & 0xff0000u) | (right << 24u);
+  dst[bi] = vec2<u32>(lo, hi);
 }
