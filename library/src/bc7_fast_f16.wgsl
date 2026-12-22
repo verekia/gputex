@@ -29,15 +29,16 @@
 //     255, which mode 4 gets for free. (One shared value loses 0.8 dB on
 //     soft-alpha sprites or 0.4 dB on smooth normal maps.)
 //
-// FIT: project on the axis (for mode 4 the split channel is its own
-// coordinate), assign levels over a slightly inset range, and regress the
-// coordinates on the levels — three moments give the least-squares end
-// points of each plane, no second pass over the texels. 30% of endpoint 0's
-// rounding error is passed on to endpoint 1 with opposite sign, centring
-// the error on the texels in between.
-//   Against the previous kernel (extents end points, no refit), RGBA PSNR:
-//   colour +0.06..0.55 dB, normal maps +0.25..0.9, packed ORM
-//   +0.05..0.6, alpha +0.4..0.85; gray maps ±0.01.
+// FIT: project on the axis, assign levels over a slightly inset range, and
+// regress the coordinates on the levels — three moments give the
+// least-squares end points of the line, no second pass over the texels. Mode
+// 4's split channel is its own coordinate and just takes its range, inset by
+// 2% at each end: a regression there gains 0.05 dB for 5% of the kernel. 30%
+// of endpoint 0's rounding error is passed on to endpoint 1 with opposite
+// sign, centring the error on the texels in between.
+//   Against the kernel before it (extents end points, no refit), RGBA PSNR:
+//   colour +0.05..0.35 dB, normal maps +0.1..0.4, packed ORM
+//   +0.4, alpha +0.25..0.7; gray maps unchanged.
 //
 // SHAPE: the block is sixteen vec4s (one per channel per 2×2 quad) in
 // registers, every per-texel pass is four vec4 operations; no texel array,
@@ -48,9 +49,9 @@
 //   • The anchor rule (texel 0's index must lie in the lower half) is
 //     applied BEFORE indexing by mirroring the plane's map.
 //   • Index rows accumulate as float fields (≤ 2^16, exact).
-//   Static cost against the previous kernel, which had no refit (Mesa ir3 /
-//   ACO, Arm malioc; all branches): ×0.96 (Adreno), ×1.0–1.12 (Mali),
-//   ×1.04 (RDNA3). Compiler estimates, not timings.
+//   Static cost of a colour block against the kernel before it (Mesa ir3 /
+//   ACO, Arm malioc): ×0.89 (Adreno), ×0.93–1.02 (Mali), ×0.90 the vector
+//   instructions (RDNA3). Compiler estimates, not timings.
 //
 // GRAY + opaque blocks (every texel R == G == B, A == 1) are a 1-D problem
 // and take their own tail in the integer domain:
@@ -66,8 +67,7 @@
 //
 // An exhaustive oracle over modes 6/4/5 is 0.1–0.5 dB away on most content.
 // Refitting both planes first and comparing the variance they really explain
-// (what astc4x4_fast_f16.wgsl does, where it pays) gained 0.07 dB on average
-// here and 0.3 dB on cut-outs, for 11–19% more code: not adopted.
+// gained 0.07 dB on average, for 11–19% more code: not adopted.
 // Mode 1 (two subsets) bought ~+1.3 dB on multi-modal content for up to 3×
 // the pass. The CPU reference decoder handles modes 1, 4 and 6 (bc7_ref.ts).
 //
@@ -316,15 +316,13 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
     let one = select(h4(0.0), h4(1.0), vec4<bool>(dual) & (vec4<u32>(ch) == vec4<u32>(0u, 1u, 2u, 3u)));
     let rest = h4(1.0) - one;
     // Axis of the remaining channels: their largest covariance column, then
-    // two power steps. All are rescaled by that channel's variance, which
+    // one power step. Both are rescaled by that channel's variance, which
     // keeps a faint line next to a dominant split channel in f16's range.
     let Dr = D * rest;
     let e = max(max(Dr.x, Dr.y), max(Dr.z, Dr.w));
     let j = Dr == h4(e);
     let re = h(1.0) / max(e, h(1e-4));
     var v = select(select(select(h4(C.x, B.y, A.y, D.w), h4(B.x, C.y, D.z, A.y), j.z), h4(A.x, D.y, C.y, B.y), j.y), h4(D.x, A.x, B.x, C.x), j.x) * rest * re;
-    v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
-    v = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
     v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
     let ax = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
     // Plane coordinates (t = first plane, s = split channel), then the refit.
@@ -342,7 +340,9 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
     let Lt = select(h(15.0), select(h(3.0), h(7.0), idx1), dual);
     let Ls = select(h(7.0), h(3.0), idx1);
     let et = refit(t0, t1, t2, t3, bmin(t0, t1, t2, t3), bmax(t0, t1, t2, t3), Lt);
-    let es = refit(s0, s1, s2, s3, bmin(s0, s1, s2, s3), bmax(s0, s1, s2, s3), Ls);
+    let smin = bmin(s0, s1, s2, s3);
+    let smax = bmax(s0, s1, s2, s3);
+    let es = h2(smin, smax) + (smax - smin) * h2(0.02, -0.02);
     // End points in [0, 255], quantised one after the other (see header).
     let mv = m * h(255.0 / 16.0);
     let axv = ax * h(255.0 / 16.0);

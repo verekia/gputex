@@ -9,7 +9,7 @@
 //     sets: decorrelated data (normal maps, channel-packed atlases, noisy
 //     photo chroma, independent alpha) where any single 4-D line fails.
 // The choice is made from the block's covariance before encoding and both
-// modes run the same per-pixel passes (one least-squares fit per plane), so
+// modes run the same per-pixel passes (one least-squares fit), so
 // mixing them costs no extra GPU time. Always on — there is no quality
 // toggle. See the header of bc7_fast_f16.wgsl for the design and the
 // measurements.

@@ -111,8 +111,8 @@ void main() {
     // 8-bit endpoints E = 2q + p; RGB share q, alpha is 254 + p.
     vec4 v0 = floor(r0 * 255.0 + 0.5); vec4 v1 = floor(r1 * 255.0 + 0.5);
     vec4 v2 = floor(r2 * 255.0 + 0.5); vec4 v3 = floor(r3 * 255.0 + 0.5);
-    float vmin = floor(bmin(r0, r1, r2, r3) * 255.0 + 0.5);
-    float vmax = floor(bmax(r0, r1, r2, r3) * 255.0 + 0.5);
+    float vmin = floor((bmin(r0, r1, r2, r3)) * 255.0 + 0.5);
+    float vmax = floor((bmax(r0, r1, r2, r3)) * 255.0 + 0.5);
     float e0 = vmin;
     float e1 = vmax;
     if (vmax - vmin <= 15.0) {
@@ -222,18 +222,16 @@ void main() {
     ch = (ex.z == em ? 2u : ch);
     ch = (ex.w == em ? 3u : ch);
     // one = one-hot mask of the split channel, 0 for a single plane.
-    vec4 one = (dual ? vec4(equal(uvec4(ch), uvec4(0u, 1u, 2u, 3u))) : vec4(0.0));
+    vec4 one = mix(vec4(0.0), vec4(1.0), bvec4(vec4(bvec4(dual)) * vec4(equal(uvec4(ch), uvec4(0u, 1u, 2u, 3u)))));
     vec4 rest = vec4(1.0) - one;
     // Axis of the remaining channels: their largest covariance column, then
-    // two power steps. All are rescaled by that channel's variance, which
+    // one power step. Both are rescaled by that channel's variance, which
     // keeps a faint line next to a dominant split channel in f16's range.
     vec4 Dr = D * rest;
     float e = max(max(Dr.x, Dr.y), max(Dr.z, Dr.w));
     bvec4 j = equal(Dr, vec4(e));
     float re = 1.0 / max(e, 1e-4);
     vec4 v = (j.x ? vec4(D.x, A.x, B.x, C.x) : (j.y ? vec4(A.x, D.y, C.y, B.y) : (j.z ? vec4(B.x, C.y, D.z, A.y) : vec4(C.x, B.y, A.y, D.w)))) * rest * re;
-    v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
-    v = v * inversesqrt(max(dot(v, v), 6.2e-5));
     v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
     vec4 ax = v * inversesqrt(max(dot(v, v), 6.2e-5));
     // Plane coordinates (t = first plane, s = split channel), then the refit.
@@ -251,7 +249,9 @@ void main() {
     float Lt = (dual ? (idx1 ? 7.0 : 3.0) : 15.0);
     float Ls = (idx1 ? 3.0 : 7.0);
     vec2 et = refit(t0, t1, t2, t3, bmin(t0, t1, t2, t3), bmax(t0, t1, t2, t3), Lt);
-    vec2 es = refit(s0, s1, s2, s3, bmin(s0, s1, s2, s3), bmax(s0, s1, s2, s3), Ls);
+    float smin = bmin(s0, s1, s2, s3);
+    float smax = bmax(s0, s1, s2, s3);
+    vec2 es = vec2(smin, smax) + (smax - smin) * vec2(0.02, -0.02);
     // End points in [0, 255], quantised one after the other (see header).
     vec4 mv = m * (255.0 / 16.0);
     vec4 axv = ax * (255.0 / 16.0);

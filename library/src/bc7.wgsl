@@ -233,15 +233,13 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
     let one = select(h4(0.0), h4(1.0), vec4<bool>(dual) & (vec4<u32>(ch) == vec4<u32>(0u, 1u, 2u, 3u)));
     let rest = h4(1.0) - one;
     // Axis of the remaining channels: their largest covariance column, then
-    // two power steps. All are rescaled by that channel's variance, which
+    // one power step. Both are rescaled by that channel's variance, which
     // keeps a faint line next to a dominant split channel in f16's range.
     let Dr = D * rest;
     let e = max(max(Dr.x, Dr.y), max(Dr.z, Dr.w));
     let j = Dr == h4(e);
     let re = h(1.0) / max(e, h(1e-4));
     var v = select(select(select(h4(C.x, B.y, A.y, D.w), h4(B.x, C.y, D.z, A.y), j.z), h4(A.x, D.y, C.y, B.y), j.y), h4(D.x, A.x, B.x, C.x), j.x) * rest * re;
-    v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
-    v = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
     v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
     let ax = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
     // Plane coordinates (t = first plane, s = split channel), then the refit.
@@ -259,7 +257,9 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
     let Lt = select(h(15.0), select(h(3.0), h(7.0), idx1), dual);
     let Ls = select(h(7.0), h(3.0), idx1);
     let et = refit(t0, t1, t2, t3, bmin(t0, t1, t2, t3), bmax(t0, t1, t2, t3), Lt);
-    let es = refit(s0, s1, s2, s3, bmin(s0, s1, s2, s3), bmax(s0, s1, s2, s3), Ls);
+    let smin = bmin(s0, s1, s2, s3);
+    let smax = bmax(s0, s1, s2, s3);
+    let es = h2(smin, smax) + (smax - smin) * h2(0.02, -0.02);
     // End points in [0, 255], quantised one after the other (see header).
     let mv = m * h(255.0 / 16.0);
     let axv = ax * h(255.0 / 16.0);
