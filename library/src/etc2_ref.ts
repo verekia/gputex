@@ -39,17 +39,17 @@
 //     makes 'high' ≤ 'fast' per block BY CONSTRUCTION, which is what lets
 //     the GPU suite gate the shader against it as the reference.
 //
-// The encoder never emits T or H: they help blocks with two chroma clusters
-// (coloured edges, normal-map facets, text), but need a clustering pass that
-// about doubles the shader's arithmetic. The decoder handles all five modes
-// so any spec-valid ETC2 RGB8 stream round-trips.
+// The encoder never emits T or H: their win over the modes above is narrow
+// (two-chroma-cluster blocks) and needs a clustering pass that would double
+// the encoder for a corner case. The decoder handles all five modes so any
+// spec-valid ETC2 RGB8 stream round-trips.
 //
 // Arithmetic happens in integer 0..255 space (errors are exact integer sums).
-// The WGSL port works relative to the block mean in the sampler's [0, 1]
-// domain (a speed choice), so its sums carry rounding noise and it resolves
-// ties (modifier, table, flip, corner rounding) differently from this mirror.
-// Ties are common on 8-bit data: 1–40% of blocks differ in some bit in f32,
-// more in f16, at the same PSNR (within 0.02 dB).
+// The WGSL port keeps its channel sums in the sampler's [0, 1] domain (a
+// speed choice), so its f32 sums carry rounding noise and it resolves exact
+// decision ties (flip preselect, ETC1-vs-planar, planar corner rounding) at
+// random relative to this mirror: ~0.1-0.7% of colour blocks differ, with
+// equal expected error. Exactly-gray blocks match exactly.
 
 /** 48-value input: 16 RGB triplets, channel-interleaved, row-major, each in [0, 1]. */
 export type ETC2Pixels = Readonly<ArrayLike<number>>
@@ -674,15 +674,13 @@ function encodeFastBlock(px: Int32Array): ETC2Block {
     const vc = PLANAR_GINV[2]![0]! * sA + PLANAR_GINV[2]![1]! * sB + PLANAR_GINV[2]![2]! * sC
     const qO = quant(oc, maxCode[c]!)
     const qH = quant(hc, maxCode[c]!)
-    const eO = extendOHV[c]!(qO)
-    const eH = extendOHV[c]!(qH)
-    // The error's H·V term is large (4.5 against 3.5 on the squares), so V is
-    // rounded with H's rounding error taken into account.
-    const qV = quant(vc - (4.5 / 7) * (eH - hc), maxCode[c]!)
-    const eV = extendOHV[c]!(qV)
+    const qV = quant(vc, maxCode[c]!)
     o.push(qO)
     h.push(qH)
     v.push(qV)
+    const eO = extendOHV[c]!(qO)
+    const eH = extendOHV[c]!(qH)
+    const eV = extendOHV[c]!(qV)
     planarEst +=
       sq -
       2 * (eO * sA + eH * sB + eV * sC) +

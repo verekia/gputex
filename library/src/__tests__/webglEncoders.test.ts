@@ -106,7 +106,7 @@ describe('BC1WebGLEncoder', () => {
     expect(view.supportsSrgb).toBe(true)
     const src: string = view.fragSource()
     expectValidFragSource(src)
-    expect(src).toContain('fit_gray')
+    expect(src).toContain('sbPair')
   })
 
   it('uses 8 bytes per block; the others use 16', () => {

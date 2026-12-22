@@ -1,273 +1,631 @@
-// ETC2 RGB8 compute shader encoder — f32 fallback for devices without
-// shader-f16.
+// ETC2 RGB8 compute shader encoder.
 //
-// Same text as etc2_fast_f16.wgsl with `h` aliased to f32: keep the two in
-// step. The algorithm and the measurements are documented there.
-// webgl/glsl/etc2.frag.glsl is the GLSL port of this file, and etc2_ref.ts's
-// 'fast' mode the CPU mirror.
+// Each invocation encodes one 4x4 pixel block into an 8-byte ETC2 RGB8 block
+// written as 2 x u32 into the destination storage buffer. ETC2 blocks are
+// big-endian on the wire (byte 0 = bits 63..56), so both words are byte-
+// swapped on the way out. This is the f32 fallback; the f16 module
+// (etc2_fast_f16.wgsl) is an EXACT-VALUE port of it — byte-identical where
+// the sampler's unorm→float conversion is exact; see its header.
 //
-// ETC2 block layout: 64 bits, big-endian. `hi` holds colours and tables,
-// `lo` two 16-bit index planes; texel (x, y) is bit 4x + y of each. An
-// overflowing B delta in the differential layout selects planar mode.
-alias h = f32;
-alias h2 = vec2<f32>;
-alias h3 = vec3<f32>;
-alias h4 = vec4<f32>;
-struct Params { blocks_x: u32, blocks_y: u32, width: u32, height: u32, y0: u32, };
+// ALGORITHM — scalar-luma selection:
+//
+//   • The ETC1 modifier is a SCALAR shift along (1,1,1), so per texel
+//     err(m) = ||e||² − 2mD + 3m² with D = luma(p) − luma(base), where
+//     luma(x) = x.r+x.g+x.b. Selection therefore needs only |D| threshold
+//     tests, and Σ||e||² per subblock is O(1) from the quadrant sums. The
+//     block-constant Σ||p||² is dropped from EVERY estimate (ETC1 flips and
+//     planar alike): only differences between estimates are ever used.
+//     The estimate is exact for unclamped decode and an upper bound on the
+//     true clamped error.
+//   • Loads: 4 textureGather quads × R,G,B for interior blocks (the gather
+//     point, normalised by the PHYSICAL texture size, sits exactly between
+//     the quad's texel centres, the other three quads by constant texel
+//     offsets; interior quads never touch the zeroed padding strip). Blocks
+//     straddling the edge of a non-multiple-of-4 image build the same quads
+//     from clamped per-texel loads — never a runtime-indexed loop: one that
+//     wrote col[x][y]/qsum[q] cost ~2% on EVERY block. Lumas are kept as 4
+//     COLUMN vectors — wire pixel order is x·4 + y — so both flips' half-
+//     blocks and the index packing use only constant indexing.
+//   • Channel sums stay in the sampler's UNIT domain: the ×255 lives in
+//     the constants that consume them (quantisers, estimates), not in 48
+//     per-texel multiplies (−3..4% GPU). Lumas are exact integers (one FMA
+//     chain per texel). The unit sums carry f32 rounding noise, which only
+//     moves exact decision ties (quality-neutral: ~0.1-0.5% of colour
+//     blocks change bytes, ΔPSNR ±0.001 dB); the gray path, where the two
+//     flips often tie exactly, rounds its five scalars back to integers
+//     and stays byte-identical to the integer-domain form.
+//   • Flip preselect, O(1): per subblock the residual after continuous luma
+//     modulation is within-variance − κ·(luma variance)/3, κ = 0.9. κ = 1
+//     is the exact chroma residual; keeping a tenth of the luma variance
+//     prefers the split with less luma spread for the 4-level tables to
+//     cover (+0.07-0.10 dB on photo colour vs κ = 1, free). Only the chosen
+//     flip is searched. Evaluated in half-difference form (only the two
+//     halves' difference varies between flips; −1..2% GPU).
+//   • Exactly-gray blocks (R = G = B in every texel, tested on the raw
+//     gathers before any luma or sum is formed; their lumas and sums then
+//     come from R alone — a third of the load-side ALU, −4..5% on gray
+//     maps) have no chroma to steer the preselect, so both flips
+//     are scored — worth ~0.3 dB on roughness/AO content over any O(1)
+//     proxy tried (luma variance, luma range, squared range all land at
+//     −0.30 dB; deciding the flip on the cover table's score alone loses
+//     0.3-0.5 dB). They use a one-channel copy of the fit (fit_gray), the
+//     second flip is a separate straight-line call (the older
+//     single-call-site loop cost 7-9% even on colour content that never ran
+//     its second iteration), and their planar solve runs on two channels:
+//     R and B share the 6-bit code, G takes the 7-bit one (−4..5% on gray
+//     maps).
+//     Widening the second evaluation to chroma near-ties (the previous
+//     rule) cost 12-25% on colour textures through warp divergence for
+//     ≤ 0.015 dB.
+//   • Table search is pruned to two candidates — the table whose LARGE
+//     magnitude covers max|D| and its lower neighbour (outlier hedge).
+//     One candidate loses ~0.7-2.9 dB; all eight gain ≤ 0.05 dB. Scores use
+//     the min form: per texel min(a3² − 2·a3·ad, b3² − 2·b3·ad) is the
+//     threshold rule exactly, summed as an |x| form (see table_score). A flip's
+//     two subblocks are searched together (sb_pair): the lower-neighbour
+//     scores sit behind ONE branch, skipped when both covers are table 0 —
+//     then the lower neighbour IS the cover table. Smooth content skips it
+//     wholesale (−9..16% on displacement maps at 2K/4K); a per-subblock
+//     branch cost 2-4% on noisy content by splitting the score pair.
+//   • NO base refit (worth ~0.2 dB on photo colour for ≥ 13% GPU).
+//   • PLANAR runs unconditionally: the LSQ solve is O(1) from the block sum
+//     and the first moments Σx·p, Σy·p (the Gram inverse of the fixed
+//     sample positions is a constant; folding it into fewer coefficients
+//     saved ~1% but resolved rounding ties unlike the CPU mirror on ~9% of
+//     the colour card's blocks), and its residual is the closed form
+//     −2·θ·rhs + θᵀGθ evaluated with the QUANTISED, clamped corners —
+//     clamp-aware, which a continuous-corner estimate is not. Gating the
+//     quantised evaluation on the continuous plane's residual (an exact
+//     lower bound) is byte-identical but measured 0-1%: ~half the warps
+//     still hold a block that needs it.
+//   • T and H modes are decoded by hardware but never emitted — their win
+//     is limited to two-chroma-cluster blocks and needs a clustering pass.
+//
+// Numeric notes: every m3 in A3/B3 is divisible by 3 so m = m3/3 is exact;
+// the table-search terms are integer sums held exactly in f32 (< 2^24).
+
+struct Params {
+  blocks_x: u32,
+  blocks_y: u32,
+  width:    u32,
+  height:   u32,
+  y0:       u32, // first block row of this dispatch (row-band encodes)
+};
+
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> dst: array<vec2<u32>>;
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var smp: sampler;
 
+const A3  = array<f32, 8>(6.0, 15.0, 27.0, 39.0, 54.0, 72.0, 99.0, 141.0);
+const B3  = array<f32, 8>(24.0, 51.0, 87.0, 126.0, 180.0, 240.0, 318.0, 549.0);
+const THR = array<f32, 8>(15.0, 33.0, 57.0, 82.5, 117.0, 156.0, 208.5, 345.0);
+
+// Planar's closed-form estimate models the QUANTISED corners exactly; only
+// decode's floor-rounding (±½ per sample) is unmodelled. This small bias
+// keeps near-ties on the predictable ETC1 side.
+const PLANAR_FUDGE = 8.0;
+// Fraction of the luma variance the flip preselect treats as absorbed.
+const KAPPA = 0.9;
+const ONE3 = vec3<f32>(1.0);
+const ONE4 = vec4<f32>(1.0);
 // Float -> u32 for exact integers in [0, 2^23): x + 2^23 holds x in its
-// mantissa, so bitcast(x + MAGIC) ^ MAGIC_BITS == x. WGSL's u32(float) is a
-// SATURATING conversion (compares + selects around the convert).
+// mantissa, so bitcast(x + MAGIC) ^ MAGIC_BITS == x, and a left shift by
+// >= 8 drops the exponent bits on its own. WGSL's u32(f32) is a SATURATING
+// conversion (compares + selects around the convert): packing's 15 of them
+// cost ~2.5% GPU.
 const MAGIC = 8388608.0;
 const MAGIC_BITS = 0x4B000000u;
-fn fu(x: f32) -> u32 { return bitcast<u32>(x + MAGIC) ^ MAGIC_BITS; }
-fn hu3(x: h3) -> vec3<u32> { return bitcast<vec3<u32>>(vec3<f32>(x) + MAGIC) ^ vec3<u32>(MAGIC_BITS); }
-
-// One 8-bit level.
-const LV = h(16.0 / 255.0);
-
-fn sum2(v: h2) -> h { return v.x + v.y; }
-fn sum3(v: h3) -> h { return v.x + v.y + v.z; }
-fn hsum(v: h4) -> h { return (v.x + v.y) + (v.z + v.w); }
-
-
-// Codes 0..top nearest to a colour.
-fn encode3(v: h3, top: h3) -> h3 { return floor(clamp(v * h(1.0 / 16.0), h3(0.0), h3(1.0)) * top + h(0.5)); }
-
-// Position of x among seven ascending thresholds.
-fn rank7(x: h, a: h4, b: h3) -> u32 {
-  let p = x > a.w;
-  let q = x > select(a.y, b.y, p);
-  let r = x > select(select(a.x, a.z, q), select(b.x, b.z, q), p);
-  return select(0u, 4u, p) + select(0u, 2u, q) + select(0u, 1u, r);
-}
-
-// Byte t (0..7) of a table held in two words. A runtime-indexed constant
-// array would live in memory on most GPUs.
-fn byte_at(lo: u32, hi: u32, t: u32) -> h { return h((select(lo, hi, t > 3u) >> ((t & 3u) * 8u)) & 255u); }
-// ETC1 modifiers: small 2 5 9 13 18 24 33 47, large 8 17 29 42 60 80 106 183.
-fn mods(t: u32) -> h2 { return h2(byte_at(0x0D090502u, 0x2F211812u, t), byte_at(0x2A1D1108u, 0xB76A503Cu, t)) * LV; }
-// Error change of 8 texels under table t (see header): u = |luma deviation
-// from the base|, su = Σu.
-struct Tab { est: h, t: u32 };
-fn table(u0: h4, u1: h4, su: h, t: u32) -> Tab {
-  let m = mods(t);
-  let s = m.x + m.y;
-  let d = hsum(abs(u0 - h(1.5) * s) + abs(u1 - h(1.5) * s));
-  return Tab(h(12.0) * dot(m, m) - s * su - (m.y - m.x) * d, t);
-}
-fn better(p: Tab, q: Tab) -> Tab {
-  let c = q.est < p.est;
-  return Tab(select(p.est, q.est, c), select(p.t, q.t, c));
-}
-// The better of two tables for 8 lumas against a base of luma o: the first
-// whose large modifier (three times it, on the luma scale) reaches the
-// farthest texel, and its lower neighbour.
-fn tables(l0: h4, l1: h4, o: h) -> Tab {
-  let u0 = abs(l0 - o);
-  let u1 = abs(l1 - o);
-  let su = hsum(u0 + u1);
-  let mx = max(u0, u1);
-  let far = rank7(max(max(mx.x, mx.y), max(mx.z, mx.w)), h4(24.0, 51.0, 87.0, 126.0) * LV, h3(180.0, 240.0, 318.0) * LV);
-  return better(table(u0, u1, su, far), table(u0, u1, su, max(far, 1u) - 1u));
-}
-
-// Decoded base colour: 5-bit codes expand to 8q + ⌊q/4⌋, 4-bit ones to 17q.
-fn expand(c: h3, wide: bool) -> h3 { return select(c * h(17.0), c * h(8.0) + floor(c * h(0.25)), wide) * LV; }
-
-// ETC1 fit of the block split into halves of two quads each: 0, 2 | 1, 3, or
-// 0, 1 | 2, 3 when flipped. est = its error less the block's variance, c =
-// base codes, lum = luma of the decoded bases; m, right and bottom as below.
-struct Fit { est: h, c0: h3, c1: h3, wide: bool, flip: bool, t0: u32, t1: u32, lum0: h, lum1: h };
-fn fit(l0: h4, l1: h4, l2: h4, l3: h4, m: h3, right: h3, bottom: h3, flip: bool) -> Fit {
-  let mu1 = select(right, bottom, flip) * h(0.125);
-  // Differential mode if the 5-bit codes are within the 3-bit delta range.
-  let w0 = encode3(m - mu1, h3(31.0));
-  let w1 = encode3(m + mu1, h3(31.0));
-  let wd = w1 - w0;
-  let wide = all(wd >= h3(-4.0)) && all(wd <= h3(3.0));
-  let c0 = select(encode3(m - mu1, h3(15.0)), w0, wide);
-  let c1 = select(encode3(m + mu1, h3(15.0)), w1, wide);
-  let b0 = expand(c0, wide) - m;
-  let b1 = expand(c1, wide) - m;
-  let e0 = b0 + mu1;
-  let e1 = b1 - mu1;
-  let lum0 = sum3(b0);
-  let lum1 = sum3(b1);
-  let p = tables(l0, select(l2, l1, flip), lum0);
-  let q = tables(select(l1, l2, flip), l3, lum1);
-  let est = h(8.0) * (dot(e0, e0) + dot(e1, e1)) - h(16.0) * dot(mu1, mu1) + (p.est + q.est);
-  return Fit(est, c0, c1, wide, flip, p.t, q.t, lum0, lum1);
-}
-// The same for a gray block, on one channel: halves l0, l1 | l2, l3; mu1 =
-// the second half's mean relative to m.
-fn fit_gray(l0: h4, l1: h4, l2: h4, l3: h4, m: h, mu1: h, flip: bool) -> Fit {
-  let mu = h2(-mu1, mu1);
-  let u = clamp((m + mu) * h(1.0 / 16.0), h2(0.0), h2(1.0));
-  let w = floor(u * h(31.0) + h(0.5));
-  let wd = w.y - w.x;
-  let wide = wd >= h(-4.0) && wd <= h(3.0);
-  let c = select(floor(u * h(15.0) + h(0.5)), w, wide);
-  let b = select(c * h(17.0), c * h(8.0) + floor(c * h(0.25)), wide) * LV - m;
-  let e = b - mu;
-  let lum = b * h(3.0);
-  let p = tables(l0, l1, lum.x);
-  let q = tables(l2, l3, lum.y);
-  let est = h(24.0) * dot(e, e) - h(48.0) * mu1 * mu1 + (p.est + q.est);
-  return Fit(est, h3(c.x), h3(c.y), wide, flip, p.t, q.t, lum.x, lum.y);
-}
-
-// One index plane: texel (x, y) of the block is bit 4x + y, so a quad fills
-// bits 0, 1, 4 and 5 of its corner.
-const BITS = h4(2.0, 32.0, 16.0, 1.0);
-fn quad_bits(b: vec4<bool>) -> h { return hsum(select(h4(0.0), BITS, b)); }
-fn plane(b0: vec4<bool>, b1: vec4<bool>, b2: vec4<bool>, b3: vec4<bool>) -> u32 {
-  let q = vec4<f32>(h4(quad_bits(b0), quad_bits(b1), quad_bits(b2), quad_bits(b3)));
-  return fu(dot(q, vec4<f32>(1.0, 256.0, 4.0, 1024.0)));
-}
-
-// A channel's 5-bit base and signed 3-bit delta in the ETC1 view, as x >> 3
-// and x & 7: true if they sum below 0. (v ^ 4) − 4 is the signed delta.
-fn below(x: u32) -> bool { return (x >> 3u) + ((x & 7u) ^ 4u) < 4u; }
 
 fn bswap(x: u32) -> u32 {
   let t = ((x & 0x00ff00ffu) << 8u) | ((x >> 8u) & 0x00ff00ffu);
   return (t << 16u) | (t >> 16u);
 }
 
-// Edge blocks: one 2×2 quad from four clamped texel loads, in gather order.
-struct Quad { r: h4, g: h4, b: h4 };
-fn load_quad(p: vec2<i32>, mx: vec2<i32>) -> Quad {
-  let x = textureLoad(src_tex, min(p + vec2<i32>(0, 1), mx), 0);
-  let y = textureLoad(src_tex, min(p + vec2<i32>(1, 1), mx), 0);
-  let z = textureLoad(src_tex, min(p + vec2<i32>(1, 0), mx), 0);
-  let w = textureLoad(src_tex, min(p, mx), 0);
-  return Quad(h4(vec4<f32>(x.r, y.r, z.r, w.r)), h4(vec4<f32>(x.g, y.g, z.g, w.g)), h4(vec4<f32>(x.b, y.b, z.b, w.b)));
+fn max4(v: vec4<f32>) -> f32 {
+  return max(max(v.x, v.y), max(v.z, v.w));
+}
+
+// Base colours from subblock SUMS (8 texels each, unit domain: 31·255/2040
+// = 3.875, 15·255/2040 = 1.875): codes (as floats) and their 8-bit
+// expansions. Differential mode when the 5-bit codes are within
+// the 3-bit delta range, else individual 4-bit. Expansions in float:
+// (q<<3)|(q>>2) = floor(8.25·q) for 5 bits, (q<<4)|q = 17·q for 4 bits —
+// the mode's codes are selected first, then expanded once. (The codes
+// themselves must stay a select of q/i: recomputing floor(sum·k + 0.5)
+// with a selected k could round differently from the q the diff test saw.)
+struct Bases {
+  c0: vec3<f32>,
+  c1: vec3<f32>,
+  b0: vec3<f32>,
+  b1: vec3<f32>,
+  diff: bool,
+};
+fn quantise_bases(sum0: vec3<f32>, sum1: vec3<f32>) -> Bases {
+  let q0 = floor(sum0 * 3.875 + 0.5);
+  let q1 = floor(sum1 * 3.875 + 0.5);
+  let d = q1 - q0;
+  var o: Bases;
+  o.diff = all(d >= vec3<f32>(-4.0)) && all(d <= vec3<f32>(3.0));
+  let i0 = floor(sum0 * 1.875 + 0.5);
+  let i1 = floor(sum1 * 1.875 + 0.5);
+  o.c0 = select(i0, q0, o.diff);
+  o.c1 = select(i1, q1, o.diff);
+  let k = select(17.0, 8.25, o.diff);
+  o.b0 = floor(o.c0 * k);
+  o.b1 = floor(o.c1 * k);
+  return o;
+}
+
+// Subblock error (×3) of table t under the threshold rule, in min form:
+// per texel min(a3² − 2·a3·ad, b3² − 2·b3·ad) = (a3² − 2·a3·ad) + min(0, x)
+// with x = (b3² − a3²) − 2·(b3 − a3)·ad. min(0, x) = (x − |x|)/2, and Σx
+// and the a3 part both sum in closed form from sad = Σ ad, so per texel
+// only one FMA and one |·| add remain (|·| is a free source modifier):
+//   score = 4(a3² + b3²) − (a3 + b3)·sad − ½·Σ|x|
+// All terms are integers (or halves) below 2^24 — exact in f32, identical
+// to the per-texel min form (−2% GPU; −3% on gray maps, which search twice).
+// One vec4 per table (DK = b3² − a3², DM = −2(b3 − a3), C0 = 4(a3² + b3²),
+// C1 = −(a3 + b3)): every runtime-indexed lookup also pays a bounds clamp,
+// so four scalar arrays cost ~1% more.
+const TAB = array<vec4<f32>, 8>(
+  vec4<f32>(540.0, -36.0, 2448.0, -30.0),
+  vec4<f32>(2376.0, -72.0, 11304.0, -66.0),
+  vec4<f32>(6840.0, -120.0, 33192.0, -114.0),
+  vec4<f32>(14355.0, -174.0, 69588.0, -165.0),
+  vec4<f32>(29484.0, -252.0, 141264.0, -234.0),
+  vec4<f32>(52416.0, -336.0, 251136.0, -312.0),
+  vec4<f32>(91323.0, -438.0, 443700.0, -417.0),
+  vec4<f32>(281520.0, -816.0, 1285128.0, -690.0),
+);
+fn table_score(au: vec4<f32>, av: vec4<f32>, sad: f32, t: u32) -> f32 {
+  let k = TAB[t];
+  let xu = au * k.y + k.x;
+  let xv = av * k.y + k.x;
+  return fma(k.w, sad, k.z) - 0.5 * dot(abs(xu) + abs(xv), ONE4);
+}
+
+// Both subblocks of one flip (lumas u, v against base luma lb): cover
+// tables and their scores, then the lower neighbours behind ONE branch —
+// skipped when both covers are table 0 (the lower neighbour IS the cover
+// table; smooth content), branch-free inside so the two scores interleave.
+struct PairOut {
+  t0: u32,
+  t1: u32,
+  acc: f32,
+};
+fn sb_pair(u0: vec4<f32>, v0: vec4<f32>, lbf0: f32, u1: vec4<f32>, v1: vec4<f32>, lbf1: f32) -> PairOut {
+  let au0 = abs(u0 - lbf0);
+  let av0 = abs(v0 - lbf0);
+  let au1 = abs(u1 - lbf1);
+  let av1 = abs(v1 - lbf1);
+  let mx = vec2<f32>(max(max4(au0), max4(av0)), max(max4(au1), max4(av1)));
+  let sad0 = dot(au0 + av0, ONE4);
+  let sad1 = dot(au1 + av1, ONE4);
+  // cover = #{B3[k] < mx : k < 7}, the first table whose large modifier
+  // reaches mx — a binary search over the 7 thresholds.
+  let s1 = mx > vec2<f32>(126.0);
+  let s2 = mx > select(vec2<f32>(51.0), vec2<f32>(240.0), s1);
+  let s3 = mx > select(select(vec2<f32>(24.0), vec2<f32>(87.0), s2), select(vec2<f32>(180.0), vec2<f32>(318.0), s2), s1);
+  let cover = select(vec2<u32>(0u), vec2<u32>(4u), s1) + select(vec2<u32>(0u), vec2<u32>(2u), s2) + select(vec2<u32>(0u), vec2<u32>(1u), s3);
+  let hi0 = table_score(au0, av0, sad0, cover.x);
+  let hi1 = table_score(au1, av1, sad1, cover.y);
+  var out: PairOut;
+  out.t0 = cover.x;
+  out.t1 = cover.y;
+  out.acc = hi0 + hi1;
+  if (any(cover != vec2<u32>(0u))) {
+    let t_lo = max(cover, vec2<u32>(1u)) - vec2<u32>(1u);
+    let lo0 = table_score(au0, av0, sad0, t_lo.x);
+    let lo1 = table_score(au1, av1, sad1, t_lo.y);
+    let w0 = lo0 <= hi0;
+    let w1 = lo1 <= hi1;
+    out.t0 = select(cover.x, t_lo.x, w0);
+    out.t1 = select(cover.y, t_lo.y, w1);
+    out.acc = select(hi0, lo0, w0) + select(hi1, lo1, w1);
+  }
+  return out;
+}
+
+// One flip's fit: base quantisation + table search, and its estimate
+// (Σ||p||² omitted; sums in the unit domain, hence 2·255 = 510).
+struct FlipFit {
+  est: f32,
+  bases: Bases,
+  lb0: f32,
+  lb1: f32,
+  t0: u32,
+  t1: u32,
+};
+fn fit_flip(
+  s0u: vec4<f32>,
+  s0v: vec4<f32>,
+  s1u: vec4<f32>,
+  s1v: vec4<f32>,
+  sum0: vec3<f32>,
+  sum1: vec3<f32>,
+) -> FlipFit {
+  var out: FlipFit;
+  out.bases = quantise_bases(sum0, sum1);
+  let b0 = out.bases.b0;
+  let b1 = out.bases.b1;
+  out.lb0 = b0.r + b0.g + b0.b;
+  out.lb1 = b1.r + b1.g + b1.b;
+  let pp = sb_pair(s0u, s0v, out.lb0, s1u, s1v, out.lb1);
+  out.t0 = pp.t0;
+  out.t1 = pp.t1;
+  out.est = dot(b0, 8.0 * b0 - 510.0 * sum0) + dot(b1, 8.0 * b1 - 510.0 * sum1) + pp.acc * (1.0 / 3.0);
+  return out;
+}
+
+// fit_flip for exactly-gray blocks (r = g = b): the same arithmetic on one
+// channel; sum0/sum1 are one channel's subblock sums, as exact integers.
+fn fit_gray(
+  s0u: vec4<f32>,
+  s0v: vec4<f32>,
+  s1u: vec4<f32>,
+  s1v: vec4<f32>,
+  sum0: f32,
+  sum1: f32,
+) -> FlipFit {
+  var out: FlipFit;
+  let q0 = floor(sum0 * (31.0 / 2040.0) + 0.5);
+  let q1 = floor(sum1 * (31.0 / 2040.0) + 0.5);
+  let d = q1 - q0;
+  let diff = d >= -4.0 && d <= 3.0;
+  let i0 = floor(sum0 * (15.0 / 2040.0) + 0.5);
+  let i1 = floor(sum1 * (15.0 / 2040.0) + 0.5);
+  let c0 = select(i0, q0, diff);
+  let c1 = select(i1, q1, diff);
+  out.bases.diff = diff;
+  out.bases.c0 = vec3<f32>(c0);
+  out.bases.c1 = vec3<f32>(c1);
+  let k = select(17.0, 8.25, diff);
+  let b0 = floor(c0 * k);
+  let b1 = floor(c1 * k);
+  out.lb0 = 3.0 * b0;
+  out.lb1 = 3.0 * b1;
+  let pp = sb_pair(s0u, s0v, out.lb0, s1u, s1v, out.lb1);
+  out.t0 = pp.t0;
+  out.t1 = pp.t1;
+  out.est = 3.0 * (b0 * (8.0 * b0 - 2.0 * sum0) + b1 * (8.0 * b1 - 2.0 * sum1)) + pp.acc * (1.0 / 3.0);
+  return out;
+}
+
+// One gathered 2×2 quad: per-texel luma (gather order, exact 0..765),
+// unit-domain channel sums, and the sums of its right column and bottom row
+// (the planar moments' local parts). Gather order: w=(0,0) z=(1,0) x=(0,1)
+// y=(1,1). `gray` (R = G = B in all four texels) is set by load_quad only.
+struct Quad {
+  l: vec4<f32>,
+  s: vec3<f32>,
+  right: vec3<f32>,
+  bottom: vec3<f32>,
+  gray: bool,
+};
+fn gather_quad(r: vec4<f32>, g: vec4<f32>, b: vec4<f32>) -> Quad {
+  var o: Quad;
+  o.l = fma(r, vec4<f32>(255.0), fma(g, vec4<f32>(255.0), b * 255.0));
+  o.right = vec3<f32>(r.z + r.y, g.z + g.y, b.z + b.y);
+  o.s = o.right + vec3<f32>(r.w + r.x, g.w + g.x, b.w + b.x);
+  o.bottom = vec3<f32>(r.x + r.y, g.x + g.y, b.x + b.y);
+  return o;
+}
+
+// Edge blocks: four clamped texel loads per quad, in gather order (the
+// sums then carry the same unit-domain rounding as interior blocks).
+fn load_quad(p: vec2<i32>, max_xy: vec2<i32>) -> Quad {
+  let a = textureLoad(src_tex, min(p, max_xy), 0);
+  let b = textureLoad(src_tex, min(p + vec2<i32>(1, 0), max_xy), 0);
+  let c = textureLoad(src_tex, min(p + vec2<i32>(0, 1), max_xy), 0);
+  let d = textureLoad(src_tex, min(p + vec2<i32>(1, 1), max_xy), 0);
+  let r = vec4<f32>(c.r, d.r, b.r, a.r);
+  let g = vec4<f32>(c.g, d.g, b.g, a.g);
+  let bl = vec4<f32>(c.b, d.b, b.b, a.b);
+  var o = gather_quad(r, g, bl);
+  o.gray = all(r == g) && all(g == bl);
+  return o;
 }
 
 @compute @workgroup_size(8, 8, 1)
 fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
   // Row-band encodes dispatch a slice of the block grid starting at row y0.
   let gid = vec3<u32>(gid_raw.x, gid_raw.y + params.y0, gid_raw.z);
-  if (gid.x >= params.blocks_x || gid.y >= params.blocks_y) { return; }
-  let bi = gid.y * params.blocks_x + gid.x;
-  let base = vec2<i32>(i32(gid.x) * 4, i32(gid.y) * 4);
-
-  // The block as four 2×2 quads per channel (quad 1 = top right, 2 = bottom
-  // left, 3 = bottom right), components in gather order: x = (0,1),
-  // y = (1,1), z = (1,0), w = (0,0). Interior blocks gather between each
-  // quad's texel centres, normalised by the PHYSICAL (padded) texture size;
-  // blocks straddling the source edge clamp instead.
-  var r0: h4; var r1: h4; var r2: h4; var r3: h4;
-  var g0: h4; var g1: h4; var g2: h4; var g3: h4;
-  var b0: h4; var b1: h4; var b2: h4; var b3: h4;
-  if (u32(base.x) + 4u <= params.width && u32(base.y) + 4u <= params.height) {
-    let uv = (vec2<f32>(base) + 1.0) / vec2<f32>(textureDimensions(src_tex));
-    r0 = h4(textureGather(0, src_tex, smp, uv));
-    g0 = h4(textureGather(1, src_tex, smp, uv));
-    b0 = h4(textureGather(2, src_tex, smp, uv));
-    r1 = h4(textureGather(0, src_tex, smp, uv, vec2<i32>(2, 0)));
-    g1 = h4(textureGather(1, src_tex, smp, uv, vec2<i32>(2, 0)));
-    b1 = h4(textureGather(2, src_tex, smp, uv, vec2<i32>(2, 0)));
-    r2 = h4(textureGather(0, src_tex, smp, uv, vec2<i32>(0, 2)));
-    g2 = h4(textureGather(1, src_tex, smp, uv, vec2<i32>(0, 2)));
-    b2 = h4(textureGather(2, src_tex, smp, uv, vec2<i32>(0, 2)));
-    r3 = h4(textureGather(0, src_tex, smp, uv, vec2<i32>(2, 2)));
-    g3 = h4(textureGather(1, src_tex, smp, uv, vec2<i32>(2, 2)));
-    b3 = h4(textureGather(2, src_tex, smp, uv, vec2<i32>(2, 2)));
-  } else {
-    let mx = vec2<i32>(i32(params.width) - 1, i32(params.height) - 1);
-    let q0 = load_quad(base, mx); r0 = q0.r; g0 = q0.g; b0 = q0.b;
-    let q1 = load_quad(base + vec2<i32>(2, 0), mx); r1 = q1.r; g1 = q1.g; b1 = q1.b;
-    let q2 = load_quad(base + vec2<i32>(0, 2), mx); r2 = q2.r; g2 = q2.g; b2 = q2.b;
-    let q3 = load_quad(base + vec2<i32>(2, 2), mx); r3 = q3.r; g3 = q3.g; b3 = q3.b;
+  if (gid.x >= params.blocks_x || gid.y >= params.blocks_y) {
+    return;
   }
 
-  // Sums over the right half, the bottom half and the block, per channel. m
-  // is the mean ×16; everything else is relative to it, in the same units.
-  let hr = r1 + r3; let hg = g1 + g3; let hb = b1 + b3;
-  let vr = hr + (r0 + r2); let vg = hg + (g0 + g2); let vb = hb + (b0 + b2);
-  let m = h3(hsum(vr), hsum(vg), hsum(vb));
-  let m8 = m * h(8.0);
-  let right = h3(hsum(hr), hsum(hg), hsum(hb)) * h(16.0) - m8;
-  let bottom = h3(hsum(r2 + r3), hsum(g2 + g3), hsum(b2 + b3)) * h(16.0) - m8;
-  // Lumas.
-  let lm = sum3(m);
-  let l0 = (r0 + g0 + b0) * h(16.0) - lm;
-  let l1 = (r1 + g1 + b1) * h(16.0) - lm;
-  let l2 = (r2 + g2 + b2) * h(16.0) - lm;
-  let l3 = (r3 + g3 + b3) * h(16.0) - lm;
+  let block_index = gid.y * params.blocks_x + gid.x;
+  let base_xy = vec2<i32>(i32(gid.x) * 4, i32(gid.y) * 4);
 
-  // ------------------------------------------------------------ planar --
-  // gx = Σx·d and gy = Σy·d for d = colour − mean; corners O, H, V relative
-  // to m; e* = rounding errors of the decoded corners.
-  let gx = h3(vr.y + vr.z, vg.y + vg.z, vb.y + vb.z) * h(16.0) - m8 + right * h(2.0);
-  let gy = h3(vr.x + vr.y, vg.x + vg.y, vb.x + vb.y) * h(16.0) - m8 + bottom * h(2.0);
-  let so = (gx + gy) * h(-0.075);
-  let sh = gx * h(0.125) - gy * h(0.075);
-  let sv = gy * h(0.125) - gx * h(0.075);
-  // 6-bit codes expand to 4q + ⌊q/16⌋, 7-bit ones to 2q + ⌊q/64⌋.
-  let top = h3(63.0, 127.0, 63.0);
-  let x1 = h3(4.0, 2.0, 4.0);
-  let x0 = h3(1.0 / 16.0, 1.0 / 64.0, 1.0 / 16.0);
-  let qo = encode3(m + so, top);
-  let qh = encode3(m + sh, top);
-  let eo = (qo * x1 + floor(qo * x0)) * LV - m - so;
-  let eh = (qh * x1 + floor(qh * x0)) * LV - m - sh;
-  let qv = encode3(m + sv - eh * h(4.5 / 7.0), top);
-  let ev = (qv * x1 + floor(qv * x0)) * LV - m - sv;
-  let pe = (eo * eo + eh * eh + ev * ev) * h(3.5) + eo * (eh + ev) * h(0.5) + eh * ev * h(4.5);
-  // Less the block's variance, as for ETC1; plus 8 levels² for the rounding
-  // of the interpolated samples.
-  let planar_est = sum3(pe) - (dot(gx, gx) + dot(gy, gy)) * h(0.05) + h(8.0) * LV * LV;
-
-  // -------------------------------------------------------------- ETC1 --
-  var f: Fit;
-  if (all(m.xy == m.yz) && all(right.xy == right.yz) && all(bottom.xy == bottom.yz)) {
-    // Gray (or as good as): both flips.
-    f = fit_gray(l0, l2, l1, l3, m.x, right.x * h(0.125), false);
-    let g = fit_gray(l0, l1, l2, l3, m.x, bottom.x * h(0.125), true);
-    if (g.est < f.est) { f = g; }
+  // Luma by column: col[x][y]. Quadrant q = (x >= 2) | (y >= 2) << 1.
+  var col: array<vec4<f32>, 4>;
+  var qsum: array<vec3<f32>, 4>;
+  // Planar right-hand sides: Σ x·p and Σ y·p (all sums in the unit domain).
+  var sxp = vec3<f32>(0.0);
+  var syp = vec3<f32>(0.0);
+  // Exactly gray (R = G = B in every texel): no chroma, so the gray path
+  // below searches both flips on one channel, and R and B share their
+  // planar solve (same 6-bit code) — only R (6-bit) and G (7-bit) remain.
+  var gray: bool;
+  if (u32(base_xy.x) + 4u <= params.width && u32(base_xy.y) + 4u <= params.height) {
+    let inv = vec2<f32>(1.0) / vec2<f32>(textureDimensions(src_tex));
+    let c0 = (vec2<f32>(base_xy) + 1.0) * inv;
+    let r0 = textureGather(0, src_tex, smp, c0);
+    let g0 = textureGather(1, src_tex, smp, c0);
+    let b0 = textureGather(2, src_tex, smp, c0);
+    let r1 = textureGather(0, src_tex, smp, c0, vec2<i32>(2, 0));
+    let g1 = textureGather(1, src_tex, smp, c0, vec2<i32>(2, 0));
+    let b1 = textureGather(2, src_tex, smp, c0, vec2<i32>(2, 0));
+    let r2 = textureGather(0, src_tex, smp, c0, vec2<i32>(0, 2));
+    let g2 = textureGather(1, src_tex, smp, c0, vec2<i32>(0, 2));
+    let b2 = textureGather(2, src_tex, smp, c0, vec2<i32>(0, 2));
+    let r3 = textureGather(0, src_tex, smp, c0, vec2<i32>(2, 2));
+    let g3 = textureGather(1, src_tex, smp, c0, vec2<i32>(2, 2));
+    let b3 = textureGather(2, src_tex, smp, c0, vec2<i32>(2, 2));
+    gray = all(r0 == g0) && all(g0 == b0) && all(r1 == g1) && all(g1 == b1) &&
+           all(r2 == g2) && all(g2 == b2) && all(r3 == g3) && all(g3 == b3);
+    if (gray) {
+      // Lumas and sums from R alone (the gray path reads only the R lanes
+      // of qsum/sxp/syp): a third of the colour path's load-side ALU. The
+      // luma is rounded: r·765 alone misses 3k by an f32 ulp for 87 of the
+      // 256 values (the f16 module's conversion snaps it), and (r·255)·3 is
+      // exact but fast-math may refold it into r·765.
+      let l0 = round(r0 * 765.0);
+      let l1 = round(r1 * 765.0);
+      let l2 = round(r2 * 765.0);
+      let l3 = round(r3 * 765.0);
+      let rt0 = r0.z + r0.y;
+      let rt1 = r1.z + r1.y;
+      let rt2 = r2.z + r2.y;
+      let rt3 = r3.z + r3.y;
+      let s0 = rt0 + (r0.w + r0.x);
+      let s1 = rt1 + (r1.w + r1.x);
+      let s2 = rt2 + (r2.w + r2.x);
+      let s3 = rt3 + (r3.w + r3.x);
+      qsum[0] = vec3<f32>(s0);
+      qsum[1] = vec3<f32>(s1);
+      qsum[2] = vec3<f32>(s2);
+      qsum[3] = vec3<f32>(s3);
+      sxp = vec3<f32>((rt0 + rt1) + (rt2 + rt3) + 2.0 * (s1 + s3));
+      syp = vec3<f32>(((r0.x + r0.y) + (r1.x + r1.y)) + ((r2.x + r2.y) + (r3.x + r3.y)) + 2.0 * (s2 + s3));
+      col[0] = vec4<f32>(l0.w, l0.x, l2.w, l2.x);
+      col[1] = vec4<f32>(l0.z, l0.y, l2.z, l2.y);
+      col[2] = vec4<f32>(l1.w, l1.x, l3.w, l3.x);
+      col[3] = vec4<f32>(l1.z, l1.y, l3.z, l3.y);
+    } else {
+      let q0 = gather_quad(r0, g0, b0);
+      let q1 = gather_quad(r1, g1, b1);
+      let q2 = gather_quad(r2, g2, b2);
+      let q3 = gather_quad(r3, g3, b3);
+      qsum[0] = q0.s;
+      qsum[1] = q1.s;
+      qsum[2] = q2.s;
+      qsum[3] = q3.s;
+      sxp = (q0.right + q1.right) + (q2.right + q3.right) + 2.0 * (q1.s + q3.s);
+      syp = (q0.bottom + q1.bottom) + (q2.bottom + q3.bottom) + 2.0 * (q2.s + q3.s);
+      col[0] = vec4<f32>(q0.l.w, q0.l.x, q2.l.w, q2.l.x);
+      col[1] = vec4<f32>(q0.l.z, q0.l.y, q2.l.z, q2.l.y);
+      col[2] = vec4<f32>(q1.l.w, q1.l.x, q3.l.w, q3.l.x);
+      col[3] = vec4<f32>(q1.l.z, q1.l.y, q3.l.z, q3.l.y);
+    }
   } else {
-    let lr = sum3(right);
-    let lb = sum3(bottom);
-    f = fit(l0, l1, l2, l3, m, right, bottom, h(0.9) * lb * lb - h(3.0) * dot(bottom, bottom) < h(0.9) * lr * lr - h(3.0) * dot(right, right));
+    // Edge of a non-multiple-of-4 image: clamp to the last texel.
+    let max_xy = vec2<i32>(i32(params.width) - 1, i32(params.height) - 1);
+    let q0 = load_quad(base_xy, max_xy);
+    let q1 = load_quad(base_xy + vec2<i32>(2, 0), max_xy);
+    let q2 = load_quad(base_xy + vec2<i32>(0, 2), max_xy);
+    let q3 = load_quad(base_xy + vec2<i32>(2, 2), max_xy);
+    qsum[0] = q0.s;
+    qsum[1] = q1.s;
+    qsum[2] = q2.s;
+    qsum[3] = q3.s;
+    sxp = (q0.right + q1.right) + (q2.right + q3.right) + 2.0 * (q1.s + q3.s);
+    syp = (q0.bottom + q1.bottom) + (q2.bottom + q3.bottom) + 2.0 * (q2.s + q3.s);
+    col[0] = vec4<f32>(q0.l.w, q0.l.x, q2.l.w, q2.l.x);
+    col[1] = vec4<f32>(q0.l.z, q0.l.y, q2.l.z, q2.l.y);
+    col[2] = vec4<f32>(q1.l.w, q1.l.x, q3.l.w, q3.l.x);
+    col[3] = vec4<f32>(q1.l.z, q1.l.y, q3.l.z, q3.l.y);
+    gray = q0.gray && q1.gray && q2.gray && q3.gray;
   }
 
+  let total = (qsum[0] + qsum[1]) + (qsum[2] + qsum[3]);
+  // Right and bottom halves (subblock 1 of flip 0 / flip 1).
+  let right = qsum[1] + qsum[3];
+  let bottom = qsum[2] + qsum[3];
+
+  var planar_est: f32;
+  var qo: vec3<f32>;
+  var qh: vec3<f32>;
+  var qv: vec3<f32>;
+  var bflip = 0u;
+  var sel: FlipFit;
+  if (gray) {
+    // The unit-domain sums carry f32 rounding noise; gray blocks resolve
+    // exact est ties (the two flips often tie), so their five scalars are
+    // snapped back to the exact integers first.
+    let tr = round(total.r * 255.0);
+    let r1 = round(right.r * 255.0);
+    let b1 = round(bottom.r * 255.0);
+    // Planar on two channels: R and B share the 6-bit solve.
+    let rB = round(sxp.r * 255.0) * 0.25;
+    let rC = round(syp.r * 255.0) * 0.25;
+    let rA = tr - rB - rC;
+    let po = 0.2875 * rA - 0.0125 * rB - 0.0125 * rC;
+    let ph = -0.0125 * rA + 0.4875 * rB - 0.3125 * rC;
+    let pv = -0.0125 * rA - 0.3125 * rB + 0.4875 * rC;
+    let pmax = vec2<f32>(63.0, 127.0);
+    let qo2 = clamp(floor(po * (pmax / 255.0) + 0.5), vec2<f32>(0.0), pmax);
+    let qh2 = clamp(floor(ph * (pmax / 255.0) + 0.5), vec2<f32>(0.0), pmax);
+    let qv2 = clamp(floor(pv * (pmax / 255.0) + 0.5), vec2<f32>(0.0), pmax);
+    let xk = vec2<f32>(4.0625, 2.015625);
+    let eo = floor(qo2 * xk);
+    let eh = floor(qh2 * xk);
+    let ev = floor(qv2 * xk);
+    let gram = 3.5 * (eo * eo + eh * eh + ev * ev) + 0.5 * eo * (eh + ev) + 4.5 * eh * ev;
+    let pe = gram - 2.0 * (eo * rA + eh * rB + ev * rC);
+    planar_est = 2.0 * pe.x + pe.y + PLANAR_FUDGE;
+    qo = qo2.xyx;
+    qh = qh2.xyx;
+    qv = qv2.xyx;
+
+    let sum1a = r1;
+    let sum0a = tr - r1;
+    let sum1b = b1;
+    let sum0b = tr - b1;
+    sel = fit_gray(col[0], col[1], col[2], col[3], sum0a, sum1a);
+    let alt = fit_gray(
+      vec4<f32>(col[0].xy, col[1].xy),
+      vec4<f32>(col[2].xy, col[3].xy),
+      vec4<f32>(col[0].zw, col[1].zw),
+      vec4<f32>(col[2].zw, col[3].zw),
+      sum0b,
+      sum1b,
+    );
+    if (alt.est < sel.est) {
+      sel = alt;
+      bflip = 1u;
+    }
+  } else {
+    // LSQ plane in closed form: rhs rA = Σ(1 − x/4 − y/4)·p, rB = Σ(x/4)·p,
+    // rC = Σ(y/4)·p times the constant inverse Gram matrix (the same
+    // coefficient form as the CPU mirror, so rounding ties resolve alike);
+    // estimate with the quantised, clamped corners: −2·θ·rhs + θᵀGθ. In
+    // the unit domain the corner clamp is a free saturate().
+    let rB = sxp * 0.25;
+    let rC = syp * 0.25;
+    let rA = total - rB - rC;
+    let po = 0.2875 * rA - 0.0125 * rB - 0.0125 * rC;
+    let ph = -0.0125 * rA + 0.4875 * rB - 0.3125 * rC;
+    let pv = -0.0125 * rA - 0.3125 * rB + 0.4875 * rC;
+    let pmax = vec3<f32>(63.0, 127.0, 63.0);
+    qo = floor(saturate(po) * pmax + 0.5);
+    qh = floor(saturate(ph) * pmax + 0.5);
+    qv = floor(saturate(pv) * pmax + 0.5);
+    // 6-bit expand (q<<2)|(q>>4) = floor(4.0625·q); 7-bit (q<<1)|(q>>6) = floor(2.015625·q).
+    let xk = vec3<f32>(4.0625, 2.015625, 4.0625);
+    let eo = floor(qo * xk);
+    let eh = floor(qh * xk);
+    let ev = floor(qv * xk);
+    // θᵀGθ − 2θ·rhs in Horner form (rhs scaled back to 0..255 units).
+    let mA = -510.0 * rA;
+    let mB = -510.0 * rB;
+    let mC = -510.0 * rC;
+    let pe = eo * (3.5 * eo + 0.5 * (eh + ev) + mA) + eh * (3.5 * eh + 4.5 * ev + mB) + ev * (3.5 * ev + mC);
+    planar_est = dot(pe, ONE3) + PLANAR_FUDGE;
+
+    // Flip 0 splits columns (subblock 1 = right half), flip 1 splits rows
+    // (subblock 1 = bottom half). Per flip, the preselect residual minus
+    // flip-independent terms: with the halves' difference Δ = s0 − s1 and
+    // δ = Σ_c Δ_c, −Σ||s||²/8 + κ·(Σℓ)²/24 over the two subblocks is
+    // (κ·δ² − 3·||Δ||²)/48 plus a flip-independent constant.
+    let da = total - 2.0 * right;
+    let db = total - 2.0 * bottom;
+    let la = dot(da, ONE3);
+    let lb = dot(db, ONE3);
+    let res_a = KAPPA * la * la - 3.0 * dot(da, da);
+    let res_b = KAPPA * lb * lb - 3.0 * dot(db, db);
+    let fb = res_b < res_a;
+    bflip = select(0u, 1u, fb);
+    let sum1 = select(right, bottom, fb);
+    // sb_pair is order-blind within a subblock: rows 0-1 of columns 0-1 are
+    // in subblock 0 and rows 2-3 of columns 2-3 in subblock 1 for either
+    // flip, so only the other two half-columns swap (8 selects, not 16).
+    let cz = vec4<f32>(col[0].zw, col[1].zw);
+    let cx = vec4<f32>(col[2].xy, col[3].xy);
+    sel = fit_flip(
+      vec4<f32>(col[0].xy, col[1].xy),
+      select(cz, cx, fb),
+      vec4<f32>(col[2].zw, col[3].zw),
+      select(cx, cz, fb),
+      total - sum1,
+      sum1,
+    );
+  }
+
+  // ------------------------------------------------------------ packing --
   var hi: u32;
   var lo: u32;
-  if (f.est <= planar_est) {
-    // A byte per channel: base5 · 8 + (delta & 7), or base4a · 16 + base4b.
-    let cd = f.c1 - f.c0;
-    let c = hu3(select(f.c0 * h(16.0) + f.c1, f.c0 * h(8.0) + select(cd, cd + h(8.0), cd < h3(0.0)), f.wide));
-    hi = (c.x << 24u) | (c.y << 16u) | (c.z << 8u) | (f.t0 << 5u) | (f.t1 << 2u) | select(0u, 2u, f.wide) | select(0u, 1u, f.flip);
-    // Low plane: large modifier. High plane: negative.
-    let k0 = sum2(mods(f.t0)) * h(1.5);
-    let k1 = sum2(mods(f.t1)) * h(1.5);
-    let d0 = l0 - f.lum0;
-    let d1 = l1 - select(f.lum1, f.lum0, f.flip);
-    let d2 = l2 - select(f.lum0, f.lum1, f.flip);
-    let d3 = l3 - f.lum1;
-    lo = plane(abs(d0) > h4(k0), abs(d1) > h4(select(k1, k0, f.flip)), abs(d2) > h4(select(k0, k1, f.flip)), abs(d3) > h4(k1))
-       | (plane(d0 < h4(0.0), d1 < h4(0.0), d2 < h4(0.0), d3 < h4(0.0)) << 16u);
+  if (sel.est <= planar_est) {
+    let t0 = sel.t0;
+    let t1 = sel.t1;
+    // Per channel byte: differential = base5 << 3 | (delta & 7), individual
+    // = base4a << 4 | base4b — built in float, converted once (MAGIC).
+    let dfl = sel.bases.diff;
+    let dd = sel.bases.c1 - sel.bases.c0;
+    let low = select(sel.bases.c1, select(dd, dd + 8.0, dd < vec3<f32>(0.0)), dfl);
+    let bytes = bitcast<vec3<u32>>(fma(sel.bases.c0, vec3<f32>(select(16.0, 8.0, dfl)), low) + MAGIC);
+    hi = (bytes.r << 24u) | (bytes.g << 16u) | (bytes.b << 8u) | (t0 << 5u) | (t1 << 2u) | select(0u, 2u, dfl) | bflip;
+    // Wire indices, column by column (bit x·4 + y): flip 0 gives columns
+    // 0,1 subblock 0; flip 1 gives rows 0,1 (lanes x, y) subblock 0.
+    // LSB = large modifier, MSB = negative.
+    let fb = bflip == 1u;
+    let lb0 = sel.lb0;
+    let lb1 = sel.lb1;
+    let th0 = THR[t0];
+    let th1 = THR[t1];
+    let lb_rows = vec4<f32>(lb0, lb0, lb1, lb1);
+    let th_rows = vec4<f32>(th0, th0, th1, th1);
+    let lb_l = select(vec4<f32>(lb0), lb_rows, fb);
+    let lb_r = select(vec4<f32>(lb1), lb_rows, fb);
+    let th_l = select(vec4<f32>(th0), th_rows, fb);
+    let th_r = select(vec4<f32>(th1), th_rows, fb);
+    // Unrolled by hand (~1% over the equivalent 4-iteration loop).
+    var lsb = 0u;
+    var msb = 0u;
+    {
+      let d = col[0] - lb_l;
+      let bits = vec4<u32>(1u, 2u, 4u, 8u);
+      let large = select(vec4<u32>(0u), bits, abs(d) > th_l);
+      let neg = select(vec4<u32>(0u), bits, d < vec4<f32>(0.0));
+      lsb = lsb | (large.x | large.y | large.z | large.w);
+      msb = msb | (neg.x | neg.y | neg.z | neg.w);
+    }
+    {
+      let d = col[1] - lb_l;
+      let bits = vec4<u32>(16u, 32u, 64u, 128u);
+      let large = select(vec4<u32>(0u), bits, abs(d) > th_l);
+      let neg = select(vec4<u32>(0u), bits, d < vec4<f32>(0.0));
+      lsb = lsb | (large.x | large.y | large.z | large.w);
+      msb = msb | (neg.x | neg.y | neg.z | neg.w);
+    }
+    {
+      let d = col[2] - lb_r;
+      let bits = vec4<u32>(256u, 512u, 1024u, 2048u);
+      let large = select(vec4<u32>(0u), bits, abs(d) > th_r);
+      let neg = select(vec4<u32>(0u), bits, d < vec4<f32>(0.0));
+      lsb = lsb | (large.x | large.y | large.z | large.w);
+      msb = msb | (neg.x | neg.y | neg.z | neg.w);
+    }
+    {
+      let d = col[3] - lb_r;
+      let bits = vec4<u32>(4096u, 8192u, 16384u, 32768u);
+      let large = select(vec4<u32>(0u), bits, abs(d) > th_r);
+      let neg = select(vec4<u32>(0u), bits, d < vec4<f32>(0.0));
+      lsb = lsb | (large.x | large.y | large.z | large.w);
+      msb = msb | (neg.x | neg.y | neg.z | neg.w);
+    }
+    lo = lsb | (msb << 16u);
   } else {
-    let o = hu3(qo);
-    let i = hu3(qh);
-    let j = hu3(qv);
-    // In the ETC1 view R and G must stay in range (bits 31 and 23 are free
-    // for that) and B must not: bits 15-13 = 111 with bit 10 = 0, or 000
-    // with bit 10 = 1, whichever overflows.
-    let rx = (o.x << 1u) | (o.y >> 6u);
-    let gx7 = ((o.y & 63u) << 1u) | (o.z >> 5u);
-    hi = select(0u, 0x80000000u, below(rx)) | (o.x << 25u) | ((o.y + (o.y & 64u)) << 17u) | select(0u, 0x800000u, below(gx7))
-       | ((o.z & 32u) << 11u) | ((o.z & 24u) << 8u) | ((o.z & 7u) << 7u)
-       | select(0x400u, 0xE000u, ((o.z >> 3u) & 3u) + ((o.z >> 1u) & 3u) >= 4u) | (i.x + (i.x & 62u)) | 2u;
-    lo = (i.y << 25u) | (i.z << 19u) | (j.x << 13u) | (j.y << 6u) | j.z;
+    let pi = bitcast<vec4<u32>>(vec4<f32>(qo, qh.r) + MAGIC) ^ vec4<u32>(MAGIC_BITS);
+    let ro = pi.x; let go = pi.y; let bo = pi.z; let rh = pi.w;
+    // ETC1-view overflow fixes. R and G fields read as base + signed 3-bit
+    // delta (x >> 3, x & 7) must stay in [0, 31]: signed3(v) = (v ^ 4) − 4.
+    let xr = (ro << 1u) | (go >> 6u);
+    let xg = ((go & 63u) << 1u) | (bo >> 5u);
+    let r_fix = select(0u, 0x80000000u, (xr >> 3u) + ((xr & 7u) ^ 4u) < 4u);
+    let g_fix = select(0u, 0x800000u, (xg >> 3u) + ((xg & 7u) ^ 4u) < 4u);
+    // B must overflow: bits 47-45 = 111 with bit 42 = 0 when p + q >= 4,
+    // else 000 with bit 42 = 1.
+    let b_fix = select(0x400u, 0xE000u, ((bo >> 3u) & 3u) + ((bo >> 1u) & 3u) >= 4u);
+    // go + (go & 64) moves GO bit 6 up one place (bit 24; bit 23 is g_fix);
+    // rh + (rh & 62) spreads RH around the diff bit.
+    hi = r_fix | (ro << 25u) | ((go + (go & 64u)) << 17u) | g_fix
+       | ((bo & 32u) << 11u) | ((bo & 24u) << 8u) | ((bo & 7u) << 7u) | b_fix
+       | (rh + (rh & 62u)) | 2u;
+    // GH·2^25 | BH·2^19 | RV·2^13 | GV·2^6 | BV: two exact float field sums.
+    lo = (bitcast<u32>(fma(qh.g, 64.0, qh.b) + MAGIC) << 19u) | (bitcast<u32>(fma(fma(qv.r, 128.0, qv.g), 64.0, qv.b) + MAGIC) ^ MAGIC_BITS);
   }
 
-  dst[bi] = vec2<u32>(bswap(hi), bswap(lo));
+  dst[block_index] = vec2<u32>(bswap(hi), bswap(lo));
 }

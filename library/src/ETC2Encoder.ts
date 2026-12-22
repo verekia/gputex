@@ -8,8 +8,11 @@
 // ETC2 planar blocks; T and H modes are never emitted. See `etc2.wgsl` /
 // `etc2_ref.ts` for the algorithm and layout. Both modules read the source
 // through textureGather, so they declare the @binding(3) clamp sampler the
-// shared pipeline binds for such shaders. The f16 variant is the same text
-// with `h` aliased to f16.
+// shared pipeline binds for such shaders. The f16 variant is EXACT-VALUE
+// (every f16 quantity is an integer or half f16 represents exactly; the
+// sums stay f32), so its output matches the f32 module byte for byte
+// wherever the sampler's unorm conversion is exact — it buys register
+// space, not different results.
 //
 // See `Encoder.ts` for the shared encode pipeline. This file only declares
 // the format metadata and loads the WGSL sources.
