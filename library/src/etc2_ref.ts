@@ -9,9 +9,9 @@
 //     subblock base (a luma shift), selected by a 2-bit index.
 //   • differential (ETC1, diffbit=1): same, but base 1 is 5 bits/channel and
 //     base 2 is base 1 + a 3-bit two's-complement delta per channel.
-//   • T / H (ETC2): 4-colour paint palettes for blocks with two distinct
-//     colours, signalled by driving the differential R (T) or G (H) sum out
-//     of [0, 31].
+//   • T / H (ETC2): 4-colour paint palettes for chroma-split blocks,
+//     signalled by driving the differential R (T) or G (H) sum out of
+//     [0, 31]. Decoded here; the encoder does not emit them (see below).
 //   • planar (ETC2): three RGB corner colours (O, H, V) define a colour
 //     gradient over the block, signalled by driving the differential B sum
 //     out of range. The mode that makes ETC2 usable on smooth content.
@@ -23,25 +23,33 @@
 // modules; the wire mapping is internal.
 //
 // QUALITY LEVELS
-//   'fast' (default): the CPU mirror of etc2.wgsl — closed-form error
-//     estimates in the luma-deviation domain for a planar fit and for one
-//     flip of ETC1 (two bases and three tables per subblock), then T and H
-//     mode for the blocks neither fits. etc2_fast_f16.wgsl documents the
-//     derivations.
-//   'high': exhaustive for the ETC1 modes — both flips, BOTH differential
-//     (delta clamped into range) and individual bases, full 8-table ×
-//     4-modifier search with decode-exact clamped errors, up to 4
-//     exact-accepted refit rounds — plus a planar fit polished by ±1
-//     coordinate descent, and finally the 'fast' result, keeping whichever
-//     decodes with lower error. That last step is where its T and H blocks
-//     come from, and it makes 'high' ≤ 'fast' per block BY CONSTRUCTION,
-//     which is what lets the GPU suite gate the shader against it.
+//   'fast' (default): the CPU mirror of etc2.wgsl's scalar-luma encoder —
+//     the ETC1 modifier is a scalar shift along (1,1,1), so table and index
+//     selection run on D = luma(p) − luma(base) alone (exact modulo decode
+//     clamping): O(1) flip preselect from quadrant variance (both flips
+//     scored for exactly-gray blocks), subblock-average
+//     bases (differential when the delta fits, else individual), a
+//     two-candidate table search around max|D| (no base refit — dropped
+//     as a speed/quality trade), and a closed-form planar contest.
+//   'high': exhaustive — both flips, BOTH differential (delta clamped into
+//     range) and individual bases, full 8-table × 4-modifier search with
+//     decode-exact clamped errors, up to 4 exact-accepted refit rounds, a
+//     planar fit polished by ±1 coordinate descent — and finally the 'fast'
+//     result, keeping whichever decodes with lower error. That last step
+//     makes 'high' ≤ 'fast' per block BY CONSTRUCTION, which is what lets
+//     the GPU suite gate the shader against it as the reference.
 //
-// The decoder handles all five modes.
+// The encoder never emits T or H: they help blocks with two chroma clusters
+// (coloured edges, normal-map facets, text), but need a clustering pass that
+// about doubles the shader's arithmetic. The decoder handles all five modes
+// so any spec-valid ETC2 RGB8 stream round-trips.
 //
-// Rounding differs between the f16, f32 and f64 versions of the estimates,
-// so near-ties can resolve differently and the blocks are not byte for byte
-// the shader's; the error over an image agrees to ~0.02 dB.
+// Arithmetic happens in integer 0..255 space (errors are exact integer sums).
+// The WGSL port works relative to the block mean in the sampler's [0, 1]
+// domain (a speed choice), so its sums carry rounding noise and it resolves
+// ties (modifier, table, flip, corner rounding) differently from this mirror.
+// Ties are common on 8-bit data: 1–40% of blocks differ in some bit in f32,
+// more in f16, at the same PSNR (within 0.02 dB).
 
 /** 48-value input: 16 RGB triplets, channel-interleaved, row-major, each in [0, 1]. */
 export type ETC2Pixels = Readonly<ArrayLike<number>>
@@ -128,12 +136,7 @@ interface SubblockFit {
  * 8 tables × 4 modifiers; error accumulated with decode-exact clamping.
  */
 function fitSubblock(px: Int32Array, texels: readonly number[], base: readonly number[]): SubblockFit {
-  const best: SubblockFit = {
-    table: 0,
-    indices: new Uint8Array(8),
-    err: Infinity,
-    modSum: 0,
-  }
+  const best: SubblockFit = { table: 0, indices: new Uint8Array(8), err: Infinity, modSum: 0 }
   const idx = new Uint8Array(8)
   for (let t = 0; t < 8; t++) {
     const mods = MODIFIERS[t]!
@@ -194,10 +197,7 @@ function quantiseBases(
   clampDelta: boolean,
 ): { codes0: number[]; codes1: number[] } | null {
   if (!diff) {
-    return {
-      codes0: avg0.map(v => quant(v, 15)),
-      codes1: avg1.map(v => quant(v, 15)),
-    }
+    return { codes0: avg0.map(v => quant(v, 15)), codes1: avg1.map(v => quant(v, 15)) }
   }
   const codes0 = avg0.map(v => quant(v, 31))
   const codes1: number[] = []
@@ -476,277 +476,226 @@ function packPlanar(cand: PlanarCandidate): ETC2Block {
 }
 
 // -------------------------------------------------------------------------
-// 'fast' — the CPU mirror of the GPU kernels (see etc2_fast_f16.wgsl for the
-// derivations and the measurements). Units are 8-bit levels, and colours are
-// relative to the block mean.
+// Fast path — the CPU mirror of etc2.wgsl (see the shader header for the
+// derivations and the measured speed/quality trade-offs)
 // -------------------------------------------------------------------------
 
-// Planar error left by the rounding of the interpolated samples.
+// 3× the modifier magnitudes (D-domain) and the small/large threshold
+// 1.5·(a+b), plus the estimate gates shared with the shader.
+const A3 = MODIFIERS.map(m => 3 * m[0])
+const B3 = MODIFIERS.map(m => 3 * m[1])
+const THR3 = MODIFIERS.map(m => 1.5 * (m[0] + m[1]))
 const PLANAR_FUDGE = 8
-// Fraction of the luma variance the flip choice treats as absorbed.
+// Fraction of the luma variance the flip preselect treats as absorbed.
 const KAPPA = 0.9
-// Squared error (per block) above which T and H mode are tried.
-const TH_GATE = 1000
 
-type RGB = readonly [number, number, number]
-
-const dot3 = (a: RGB, b: RGB): number => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-const sum3 = (a: RGB): number => a[0] + a[1] + a[2]
-const map3 = (f: (c: 0 | 1 | 2) => number): RGB => [f(0), f(1), f(2)]
-const sumOf = (texels: readonly number[], f: (k: number) => number): number => texels.reduce((s, k) => s + f(k), 0)
-const ALL = Array.from({ length: 16 }, (_, k) => k)
-
-/** Index of the first of seven ascending thresholds that is ≥ x (7 if none). */
-const rank7 = (x: number, thresholds: readonly number[]): number => thresholds.filter(t => x > t).length
-
-// 3× the large modifiers of tables 0..6; 24× the midpoints between the small ones.
-const FAR = MODIFIERS.slice(0, 7).map(m => 3 * m[1])
-const MID = MODIFIERS.slice(0, 7).map((m, t) => 12 * (m[0] + MODIFIERS[t + 1]![0]))
-const TH_MID = TH_DISTANCES.slice(0, 7).map((d, t) => (d + TH_DISTANCES[t + 1]!) / 2)
-
-/** Error change of one half (8 lumas `l`, base luma `o`) under table t. */
-function tableEstimate(l: readonly number[], o: number, t: number): number {
-  const [a, b] = MODIFIERS[t]!
-  let est = 12 * (a * a + b * b)
-  for (const v of l) {
-    const u = Math.abs(v - o)
-    est -= (a + b) * u + (b - a) * Math.abs(u - 1.5 * (a + b))
+/** Σ m3·(m3 − 2|D|) for one table over a subblock's D values (×3 scale). */
+function fastTableScore(D: readonly number[], t: number): number {
+  let acc = 0
+  for (let i = 0; i < D.length; i++) {
+    const ad = Math.abs(D[i]!)
+    const m3 = ad > THR3[t]! ? B3[t]! : A3[t]!
+    acc += m3 * (m3 - 2 * ad)
   }
-  return est
+  return acc
 }
 
-/** The best of three tables; the first one wins ties. */
-function bestTable(l: readonly number[], o: number): { est: number; t: number } {
-  const u = l.map(v => Math.abs(v - o))
-  const far = rank7(Math.max(...u), FAR)
-  const mid = rank7(
-    u.reduce((s, v) => s + v, 0),
-    MID,
-  )
-  let best = { est: Infinity, t: far }
-  for (const t of [far, Math.max(far, 1) - 1, mid]) {
-    const est = tableEstimate(l, o, t)
-    if (est < best.est) best = { est, t }
-  }
-  return best
+/** Two-candidate table search: the table whose large magnitude covers
+ *  max|D| plus its lower neighbour. */
+function fastSearch(D: readonly number[]): { table: number; acc: number } {
+  let mx = 0
+  for (let i = 0; i < D.length; i++) mx = Math.max(mx, Math.abs(D[i]!))
+  let cover = 0
+  while (cover < 7 && B3[cover]! < mx) cover++
+  const tLo = cover === 0 ? 0 : cover - 1
+  const accLo = fastTableScore(D, tLo)
+  const accHi = fastTableScore(D, cover)
+  return accLo <= accHi ? { table: tLo, acc: accLo } : { table: cover, acc: accHi }
 }
 
-interface FastBase {
-  est: number
-  t: number
-  codes: RGB
-  luma: number
+/** Wire indices + modifier sum for a chosen table (selection on D only). */
+function fastIndices(D: readonly number[], t: number): SubblockFit {
+  const indices = new Uint8Array(D.length)
+  let modSum = 0
+  for (let i = 0; i < D.length; i++) {
+    const d = D[i]!
+    const large = Math.abs(d) > THR3[t]!
+    const neg = d < 0
+    indices[i] = (large ? 1 : 0) | (neg ? 2 : 0)
+    modSum += ((neg ? -1 : 1) * (large ? B3[t]! : A3[t]!)) / 3
+  }
+  return { table: t, indices, err: 0, modSum }
 }
 
-/** One half: its rounded mean colour, and one code towards the luma mid-range. */
-function fitHalf(l: readonly number[], mu: RGB, m: RGB, codes: RGB, diff: boolean): { own: FastBase; best: FastBase } {
-  const tryBase = (c: RGB): FastBase => {
-    const base = map3(i => (diff ? extend5 : extend4)(c[i]) - m[i])
-    const e = map3(i => base[i] - mu[i])
-    const luma = sum3(base)
-    const p = bestTable(l, luma)
-    return { est: 8 * dot3(e, e) + p.est, t: p.t, codes: c, luma }
-  }
-  const own = tryBase(codes)
-  const step = Math.min(...l) + Math.max(...l) > 2 * own.luma ? 1 : -1
-  const shifted = tryBase(map3(i => Math.min(diff ? 31 : 15, Math.max(0, codes[i] + step))))
-  return { own, best: shifted.est < own.est ? shifted : own }
-}
-
-interface FastTH {
-  mode: 'T' | 'H'
-  est: number
-  c1: RGB
-  c2: RGB
-  dist: number
-  indices: Uint8Array
-}
-
-/** T / H: split the block in two at its mean, one RGB444 colour each. */
-function fitTH(d: readonly RGB[], l: readonly number[], m: RGB, total: number): FastTH {
-  // Covariance with half the luma variance removed; its largest column is
-  // the split axis (as weights for the texel, hence the second projection).
-  const flat = d.map((p, k) => map3(c => p[c] - l[k]! / 6))
-  const cov = [0, 1, 2].map(i => map3(j => flat.reduce((s, p) => s + p[i as 0 | 1 | 2] * p[j], 0)))
-  const diag = [cov[0]![0], cov[1]![1], cov[2]![2]]
-  const top = Math.max(...diag)
-  const col = cov[diag.indexOf(top)]!
-  const axis = map3(c => col[c] - sum3(col) / 6)
-  const inA = d.map(p => dot3(p, axis) > 0)
-
-  const nA = inA.filter(Boolean).length
-  const nB = 16 - nA
-  const sA = map3(c => sumOf(ALL, k => (inA[k] ? d[k]![c] : 0)))
-  const mA = map3(c => sA[c] / Math.max(nA, 1))
-  const mB = map3(c => -sA[c] / Math.max(nB, 1))
-  const codes = (mu: RGB): RGB => map3(c => quant(m[c] + mu[c], 15))
-  const cA = codes(mA)
-  const cB = codes(mB)
-  const zA = map3(c => extend4(cA[c]) - m[c])
-  const zB = map3(c => extend4(cB[c]) - m[c])
-  const eA = map3(c => zA[c] - mA[c])
-  const eB = map3(c => zB[c] - mB[c])
-  const left =
-    total -
-    dot3(
-      sA,
-      map3(c => mA[c] - mB[c]),
-    ) +
-    nA * dot3(eA, eA) +
-    nB * dot3(eB, eB)
-
-  // Luma deviations from the own cluster's colour.
-  const dev = l.map((v, k) => v - sum3(inA[k] ? zA : zB))
-  const uA = sumOf(ALL, k => (inA[k] ? Math.abs(dev[k]!) : 0))
-  const uB = sumOf(ALL, k => (inA[k] ? 0 : Math.abs(dev[k]!)))
-
-  // H: both colours ± one distance.
-  const tH = rank7((uA + uB) / 48, TH_MID)
-  const xH = TH_DISTANCES[tH]!
-  const estH = (48 * xH - 2 * (uA + uB)) * xH
-  // T: one colour with 0, ± a distance, the other one alone.
-  const three = (a: boolean, u: number, n: number): { t: number; est: number } => {
-    const t = rank7((0.4 * u) / Math.max(n, 1), TH_MID)
-    const x = TH_DISTANCES[t]!
-    return {
-      t,
-      est: -2 * x * sumOf(ALL, k => (inA[k] === a ? Math.max(Math.abs(dev[k]!) - 1.5 * x, 0) : 0)),
-    }
-  }
-  const fA = three(true, uA, nA)
-  const fB = three(false, uB, nB)
-  const useA = fA.est < fB.est
-  const f = useA ? fA : fB
-
-  const indices = new Uint8Array(16)
-  if (f.est < estH) {
-    // Index 0 = colour 1; 1, 2, 3 = colour 2 +, 0, −.
-    const k0 = 1.5 * TH_DISTANCES[f.t]!
-    for (const k of ALL) indices[k] = inA[k] !== useA ? 0 : dev[k]! > k0 ? 1 : dev[k]! < -k0 ? 3 : 2
-    return {
-      mode: 'T',
-      est: left + f.est,
-      c1: useA ? cB : cA,
-      c2: useA ? cA : cB,
-      dist: f.t,
-      indices,
-    }
-  }
-  // Indices 0, 1 = colour 1 +, −; 2, 3 = colour 2 +, −. The distance's low
-  // bit is not stored: it is colour 1 ≥ colour 2.
-  const value = (c: RGB): number => (c[0] << 8) | (c[1] << 4) | c[2]
-  const aSecond = value(cA) >= value(cB) !== ((tH & 1) === 1)
-  for (const k of ALL) indices[k] = (inA[k] === aSecond ? 2 : 0) | (dev[k]! < 0 ? 1 : 0)
-  return {
-    mode: 'H',
-    est: left + estH,
-    c1: aSecond ? cB : cA,
-    c2: aSecond ? cA : cB,
-    dist: tH,
-    indices,
-  }
-}
-
-/** Pack T or H mode. The free bits make the ETC1 view's R (T) or G (H) overflow. */
-function packTH({ mode, c1, c2, dist, indices }: FastTH): ETC2Block {
-  let hi: number
-  if (mode === 'T') {
-    const a = c1[0] >> 2
-    const b = c1[0] & 3
-    // R = xxx aa, dR = x bb: 111aa + 0bb overflows if a + b ≥ 4, else 000aa + 1bb underflows.
-    hi = a + b >= 4 ? 0xe0000000 : 0x04000000
-    hi |= (a << 27) | (b << 24) | (c1[1] << 20) | (c1[2] << 16) | (c2[0] << 12) | (c2[1] << 8) | (c2[2] << 4)
-    hi |= ((dist >> 1) << 2) | 2 | (dist & 1)
-  } else {
-    const [r1, g1, b1] = c1
-    // R = x rrrr, dR = ggg must stay in range: only r + dR < 0 can leave it.
-    hi = r1 + signed3(g1 >> 1) < 0 ? 0x80000000 : 0
-    // G = xxx g b, dG = x bb: as R in T mode.
-    const a = ((g1 & 1) << 1) | (b1 >> 3)
-    const b = (b1 >> 1) & 3
-    hi |= a + b >= 4 ? 0x00e00000 : 0x00040000
-    hi |= (r1 << 27) | ((g1 >> 1) << 24) | ((g1 & 1) << 20) | ((b1 >> 3) << 19) | ((b1 & 7) << 15)
-    hi |= (c2[0] << 11) | (c2[1] << 7) | (c2[2] << 3) | (dist & 4) | 2 | ((dist >> 1) & 1)
-  }
-  let lo = 0
-  for (let k = 0; k < 16; k++) {
-    const bit = (k & 3) * 4 + (k >> 2)
-    lo |= ((indices[k]! & 1) << bit) | ((indices[k]! >> 1) << (16 + bit))
-  }
-  return wordsToBlock(hi >>> 0, lo >>> 0)
-}
-
-/** The fast encode: planar vs ETC1, then T / H for blocks neither fits. */
+/** The scalar-luma fast encode — mirrors etc2.wgsl decision for decision (up to float ties; see header). */
 function encodeFastBlock(px: Int32Array): ETC2Block {
-  const m = map3(c => sumOf(ALL, k => px[k * 3 + c]!) / 16)
-  const d: RGB[] = ALL.map(k => map3(c => px[k * 3 + c]! - m[c]))
-  const l = d.map(sum3)
-  const total = d.reduce((s, p) => s + dot3(p, p), 0)
+  // Per-texel luma sums and quadrant statistics (Σp, Σ||p||², Σℓ²).
+  const luma = new Float64Array(16)
+  const qsum = [
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+  ]
+  const qsq = [0, 0, 0, 0]
+  const qlsq = [0, 0, 0, 0]
+  // Exactly gray: R = G = B in every texel (the gray test below).
+  let gray = true
+  for (let k = 0; k < 16; k++) {
+    const r = px[k * 3]!
+    const g = px[k * 3 + 1]!
+    const b = px[k * 3 + 2]!
+    if (r !== g || g !== b) gray = false
+    const l = r + g + b
+    luma[k] = l
+    const q = ((k & 3) >= 2 ? 1 : 0) | (k >> 2 >= 2 ? 2 : 0)
+    qsum[q]![0]! += r
+    qsum[q]![1]! += g
+    qsum[q]![2]! += b
+    qsq[q]! += r * r + g * g + b * b
+    qlsq[q]! += l * l
+  }
+  const pair = (a: number, b: number): { sum: number[]; sq: number; lsq: number } => ({
+    sum: [qsum[a]![0]! + qsum[b]![0]!, qsum[a]![1]! + qsum[b]![1]!, qsum[a]![2]! + qsum[b]![2]!],
+    sq: qsq[a]! + qsq[b]!,
+    lsq: qlsq[a]! + qlsq[b]!,
+  })
 
-  // Planar: least-squares corners from Σx·d and Σy·d; V is rounded knowing
-  // H's rounding error, because their product dominates the cost.
-  const gx = map3(c => sumOf(ALL, k => (k & 3) * d[k]![c]))
-  const gy = map3(c => sumOf(ALL, k => (k >> 2) * d[k]![c]))
-  const corner = (c: number, v: number): number => (c === 1 ? extend7 : extend6)(v)
-  const maxCode = [63, 127, 63]
+  // Estimate of one base pair: Σ||p − b||² (O(1) from the sums) plus the
+  // scalar table term. Exact modulo decode clamping; an upper bound on the
+  // true error.
+  const constErr = (s: { sum: number[]; sq: number }, b: readonly number[]): number =>
+    s.sq -
+    2 * (b[0]! * s.sum[0]! + b[1]! * s.sum[1]! + b[2]! * s.sum[2]!) +
+    8 * (b[0]! * b[0]! + b[1]! * b[1]! + b[2]! * b[2]!)
+  const Dof = (texels: readonly number[], lb: number): number[] => texels.map(k => luma[k]! - lb)
+
+  interface FlipEval {
+    est: number
+    diff: boolean
+    codes: { codes0: number[]; codes1: number[] }
+    t0: number
+    t1: number
+    lb0: number
+    lb1: number
+  }
+  const evalCodes = (
+    flip: number,
+    s0: { sum: number[]; sq: number },
+    s1: { sum: number[]; sq: number },
+    diff: boolean,
+    c: { codes0: number[]; codes1: number[] },
+  ): FlipEval => {
+    const b0 = decodeBases(c.codes0, diff)
+    const b1 = decodeBases(c.codes1, diff)
+    const lb0 = b0[0]! + b0[1]! + b0[2]!
+    const lb1 = b1[0]! + b1[1]! + b1[2]!
+    const f0 = fastSearch(Dof(SUBBLOCKS[flip]![0]!, lb0))
+    const f1 = fastSearch(Dof(SUBBLOCKS[flip]![1]!, lb1))
+    return {
+      est: constErr(s0, b0) + constErr(s1, b1) + (f0.acc + f1.acc) / 3,
+      diff,
+      codes: c,
+      t0: f0.table,
+      t1: f1.table,
+      lb0,
+      lb1,
+    }
+  }
+  const evalFlip = (flip: number, s0: { sum: number[]; sq: number }, s1: { sum: number[]; sq: number }): FlipEval => {
+    const avg0 = s0.sum.map(v => v / 8)
+    const avg1 = s1.sum.map(v => v / 8)
+    const tryDiff = quantiseBases(avg0, avg1, true, false)
+    const diff = tryDiff !== null
+    const c = tryDiff ?? quantiseBases(avg0, avg1, false, false)!
+    return evalCodes(flip, s0, s1, diff, c)
+  }
+
+  // O(1) flip preselect: within-variance minus KAPPA of the luma-direction
+  // component the modifier tables can absorb, summed over both subblocks.
+  // Exactly-gray blocks (R = G = B in every texel) have no chroma to steer
+  // it, so both flips are scored.
+  const residual = (s: { sum: number[]; sq: number; lsq: number }): number => {
+    const dotSum = s.sum[0]! * s.sum[0]! + s.sum[1]! * s.sum[1]! + s.sum[2]! * s.sum[2]!
+    const lsum = s.sum[0]! + s.sum[1]! + s.sum[2]!
+    return s.sq - dotSum / 8 - (KAPPA * (s.lsq - (lsum * lsum) / 8)) / 3
+  }
+  const resA = residual(pair(0, 2)) + residual(pair(1, 3))
+  const resB = residual(pair(0, 1)) + residual(pair(2, 3))
+  let flip: number
+  let cur: FlipEval
+  if (gray) {
+    const fa = evalFlip(0, pair(0, 2), pair(1, 3))
+    const fb = evalFlip(1, pair(0, 1), pair(2, 3))
+    flip = fb.est < fa.est ? 1 : 0
+    cur = fb.est < fa.est ? fb : fa
+  } else {
+    flip = resB < resA ? 1 : 0
+    cur = evalFlip(flip, flip === 0 ? pair(0, 2) : pair(0, 1), flip === 0 ? pair(1, 3) : pair(2, 3))
+  }
+  const texels0 = SUBBLOCKS[flip]![0]!
+  const texels1 = SUBBLOCKS[flip]![1]!
+  const diff = cur.diff
+  const codes = cur.codes
+  // NO base refit — dropped with the shader (2026-07): ~0.2 dB on
+  // photographic colour for 13-30% GPU. The 'high' path keeps its exact
+  // refit rounds, so the reference still bounds what a refit could buy.
+  const fit0 = fastIndices(Dof(texels0, cur.lb0), cur.t0)
+  const fit1 = fastIndices(Dof(texels1, cur.lb1), cur.t1)
+
+  // Planar contest, closed-form: the residual of the plane the hardware
+  // will ACTUALLY decode — quantised, clamped corners — via the
+  // normal-equation identity Σ||p − f||² = Σ||p||² − 2·θ·rhs + θᵀGθ
+  // (G = the constant Gram matrix of the sample positions). Only decode's
+  // floor-rounding is unmodelled (PLANAR_FUDGE). Always evaluated — it is
+  // O(1) and gating it loses smooth content.
   const o: number[] = []
   const h: number[] = []
   const v: number[] = []
-  let planarEst = total - (dot3(gx, gx) + dot3(gy, gy)) / 20 + PLANAR_FUDGE
-  for (const c of [0, 1, 2] as const) {
-    const so = m[c] - 0.075 * (gx[c] + gy[c])
-    const sh = m[c] + 0.125 * gx[c] - 0.075 * gy[c]
-    const sv = m[c] + 0.125 * gy[c] - 0.075 * gx[c]
-    o.push(quant(so, maxCode[c]!))
-    h.push(quant(sh, maxCode[c]!))
-    const eo = corner(c, o[c]!) - so
-    const eh = corner(c, h[c]!) - sh
-    v.push(quant(sv - (4.5 / 7) * eh, maxCode[c]!))
-    const ev = corner(c, v[c]!) - sv
-    planarEst += 3.5 * (eo * eo + eh * eh + ev * ev) + 0.5 * eo * (eh + ev) + 4.5 * eh * ev
+  const maxCode = [63, 127, 63]
+  const extendOHV = [extend6, extend7, extend6]
+  let planarEst = PLANAR_FUDGE
+  for (let c = 0; c < 3; c++) {
+    let sA = 0
+    let sB = 0
+    let sC = 0
+    let sq = 0
+    for (let k = 0; k < 16; k++) {
+      const x = (k & 3) / 4
+      const y = (k >> 2) / 4
+      const p = px[k * 3 + c]!
+      sA += (1 - x - y) * p
+      sB += x * p
+      sC += y * p
+      sq += p * p
+    }
+    const oc = PLANAR_GINV[0]![0]! * sA + PLANAR_GINV[0]![1]! * sB + PLANAR_GINV[0]![2]! * sC
+    const hc = PLANAR_GINV[1]![0]! * sA + PLANAR_GINV[1]![1]! * sB + PLANAR_GINV[1]![2]! * sC
+    const vc = PLANAR_GINV[2]![0]! * sA + PLANAR_GINV[2]![1]! * sB + PLANAR_GINV[2]![2]! * sC
+    const qO = quant(oc, maxCode[c]!)
+    const qH = quant(hc, maxCode[c]!)
+    const eO = extendOHV[c]!(qO)
+    const eH = extendOHV[c]!(qH)
+    // The error's H·V term is large (4.5 against 3.5 on the squares), so V is
+    // rounded with H's rounding error taken into account.
+    const qV = quant(vc - (4.5 / 7) * (eH - hc), maxCode[c]!)
+    const eV = extendOHV[c]!(qV)
+    o.push(qO)
+    h.push(qH)
+    v.push(qV)
+    planarEst +=
+      sq -
+      2 * (eO * sA + eH * sB + eV * sC) +
+      3.5 * (eO * eO + eH * eH + eV * eV) +
+      0.5 * eO * eH +
+      0.5 * eO * eV +
+      4.5 * eH * eV
   }
 
-  // ETC1: the flip that leaves less within its halves, KAPPA of the luma
-  // variance not counted (halves are symmetric about the mean).
-  const half = (flip: number): RGB => map3(c => sumOf(SUBBLOCKS[flip]![1]!, k => d[k]![c]))
-  const gain = (s: RGB): number => 3 * dot3(s, s) - KAPPA * sum3(s) ** 2
-  const flip = gain(half(1)) > gain(half(0)) ? 1 : 0
-  const mu1 = map3(c => half(flip)[c] / 8)
-  const mu0 = map3(c => -mu1[c])
-  const codes = (mu: RGB, top: number): RGB => map3(c => quant(m[c] + mu[c], top))
-  const inRange = (a: RGB, b: RGB): boolean => a.every((q, c) => b[c]! - q >= -4 && b[c]! - q <= 3)
-  const diff = inRange(codes(mu0, 31), codes(mu1, 31))
-  const top = diff ? 31 : 15
-  const [texels0, texels1] = SUBBLOCKS[flip] as [readonly number[], readonly number[]]
-  const lumas = (texels: readonly number[]): number[] => texels.map(k => l[k]!)
-  const s0 = fitHalf(lumas(texels0), mu0, m, codes(mu0, top), diff)
-  const s1 = fitHalf(lumas(texels1), mu1, m, codes(mu1, top), diff)
-  // The shifted codes must still fit the 3-bit delta.
-  const ok = !diff || inRange(s0.best.codes, s1.best.codes)
-  const f0 = ok ? s0.best : s0.own
-  const f1 = ok ? s1.best : s1.own
-  const etcEst = total - 8 * (dot3(mu0, mu0) + dot3(mu1, mu1)) + f0.est + f1.est
-
-  const best = Math.min(etcEst, planarEst)
-  if (best > TH_GATE) {
-    const th = fitTH(d, l, m, total)
-    if (th.est < best) return packTH(th)
+  if (cur.est <= planarEst) {
+    return packEtc1({ diff, flip, codes0: codes.codes0, codes1: codes.codes1, fit0, fit1, err: cur.est })
   }
-  if (planarEst < etcEst) return packPlanar({ o, h, v, err: planarEst })
-  const indices = (texels: readonly number[], f: FastBase): SubblockFit => {
-    const [a, b] = MODIFIERS[f.t]!
-    const idx = texels.map(k => (Math.abs(l[k]! - f.luma) > 1.5 * (a + b) ? 1 : 0) | (l[k]! < f.luma ? 2 : 0))
-    return { table: f.t, indices: Uint8Array.from(idx), err: f.est, modSum: 0 }
-  }
-  return packEtc1({
-    diff,
-    flip,
-    codes0: [...f0.codes],
-    codes1: [...f1.codes],
-    fit0: indices(texels0, f0),
-    fit1: indices(texels1, f1),
-    err: etcEst,
-  })
+  return packPlanar({ o, h, v, err: planarEst })
 }
 
 // -------------------------------------------------------------------------
@@ -766,7 +715,7 @@ function blockSse(px: Int32Array, block: ETC2Block): number {
 
 /**
  * Encode a 4×4 RGB block (48 floats in [0, 1], row-major) into an 8-byte
- * ETC2 RGB8 block.
+ * ETC2 RGB8 block. Emits individual, differential or planar mode.
  */
 export function encodeETC2Block(pixels: ETC2Pixels, { quality = 'fast' }: { quality?: ETC2Quality } = {}): ETC2Block {
   if (pixels.length !== 48) {
@@ -811,9 +760,9 @@ export function encodeETC2Block(pixels: ETC2Pixels, { quality = 'fast' }: { qual
   const planar = fitPlanar(px, true)
   const highBlock = bestEtc1 && bestEtc1.err <= planar.err ? packEtc1(bestEtc1) : packPlanar(planar)
 
-  // The fast path wins with T and H blocks, and occasionally with an ETC1
-  // base the refit rounds miss; folding it in makes 'high' ≤ 'fast' by
-  // construction.
+  // The fast path can occasionally beat the exhaustive trajectory (its
+  // estimate-accepted refit reaches configs the exact-accepted rounds
+  // reject); folding it in makes 'high' ≤ 'fast' by construction.
   return blockSse(px, highBlock) <= blockSse(px, fastBlock) ? highBlock : fastBlock
 }
 

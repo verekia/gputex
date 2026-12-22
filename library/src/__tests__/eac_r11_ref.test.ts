@@ -35,19 +35,19 @@ describe('EAC R11 tables', () => {
     }
   })
 
-  it('the candidate table holds three 9-bit picks per (span, shape) cell', () => {
+  it('the candidate table holds two 9-bit picks per (span, shape) cell', () => {
     expect(SHAPE_BUCKETS).toBe(4)
     expect(CANDIDATES.length).toBe(41 * SHAPE_BUCKETS)
     for (const entry of CANDIDATES) {
-      expect(entry).toBeLessThan(1 << 27)
-      const picks = [0, 1, 2].map(i => JSON.stringify(decodePick(entry, i)))
-      expect(new Set(picks).size).toBe(3)
+      expect(entry).toBeLessThan(1 << 18)
+      const picks = [0, 1].map(i => JSON.stringify(decodePick(entry, i)))
+      expect(new Set(picks).size).toBe(2)
     }
   })
 
   it('multiplier-0 candidates only appear where spans are a few levels', () => {
     CANDIDATES.forEach((entry, cell) => {
-      for (let i = 0; i < 3; i++) {
+      for (let i = 0; i < 2; i++) {
         if (decodePick(entry, i).rule === 3) expect(Math.floor(cell / SHAPE_BUCKETS)).toBeLessThanOrEqual(6)
       }
     })
@@ -182,7 +182,7 @@ describe('EAC R11 encoder', () => {
       fastTotal += fast
       highTotal += high
     }
-    // The three-pick search stays within ~1.5 dB of the exhaustive one even
+    // The two-pick search stays within ~1.5 dB of the exhaustive one even
     // on uniform noise, its worst case.
     expect(fastTotal).toBeLessThan(highTotal * 1.4)
   })

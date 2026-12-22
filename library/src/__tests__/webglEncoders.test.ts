@@ -75,8 +75,8 @@ describe('EACR11WebGLEncoder', () => {
     const view: AnyProto = Object.create(EACR11WebGLEncoder.prototype)
     const src: string = view.fragSource()
     const lut = src.slice(src.indexOf('const uint LUT[164] = uint[164]('))
-    const want = _eacInternal.CANDIDATES.map(c => `0x${c.toString(16).padStart(7, '0')}u`)
-    expect(lut.slice(0, lut.indexOf(');')).match(/0x[0-9a-f]{7}u/g)).toEqual(want)
+    const want = _eacInternal.CANDIDATES.map(c => `0x${c.toString(16).padStart(5, '0')}u`)
+    expect(lut.slice(0, lut.indexOf(');')).match(/0x[0-9a-f]{5}u/g)).toEqual(want)
   })
 })
 
@@ -106,7 +106,7 @@ describe('BC1WebGLEncoder', () => {
     expect(view.supportsSrgb).toBe(true)
     const src: string = view.fragSource()
     expectValidFragSource(src)
-    expect(src).toContain('fit_half')
+    expect(src).toContain('fit_gray')
   })
 
   it('uses 8 bytes per block; the others use 16', () => {

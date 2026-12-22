@@ -155,11 +155,11 @@ describe('EACR11Encoder', () => {
 
   it('both WGSL modules carry the same candidate table as the CPU reference', () => {
     const view: AnyProto = Object.create(EACR11Encoder.prototype)
-    const want = _eacInternal.CANDIDATES.map(c => `0x${c.toString(16).padStart(7, '0')}u`)
+    const want = _eacInternal.CANDIDATES.map(c => `0x${c.toString(16).padStart(5, '0')}u`)
     for (const src of [view.wgslSource(), view.wgslSourceFastF16()] as string[]) {
       expect(src).toContain('@compute')
       const lut = src.slice(src.indexOf('const LUT = array<u32, 164>('))
-      expect(lut.slice(0, lut.indexOf(');')).match(/0x[0-9a-f]{7}u/g)).toEqual(want)
+      expect(lut.slice(0, lut.indexOf(');')).match(/0x[0-9a-f]{5}u/g)).toEqual(want)
     }
   })
 
@@ -245,8 +245,8 @@ describe('ETC2Encoder', () => {
     expect(src).toContain('@compute')
     expect(src).toContain('@workgroup_size')
     // Sanity: the shader exposes the ETC2-specific helpers by name.
-    expect(src).toContain('fn fit_half')
-    expect(src).toContain('fn plane')
+    expect(src).toContain('fn fit_gray')
+    expect(src).toContain('fn tables')
     expect(src).toMatch(/planar/i)
   })
 })
