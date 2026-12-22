@@ -140,13 +140,11 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
   // D·v + K.zxy·v.yzx + K.yzx·v.zxy.
   let D = h3(vrr, vgg, vbb) * nr;
   let K = h3(vgb, vrb, vrg) * nr;
-  // Principal axis: the largest covariance column, then two power steps.
+  // Principal axis: the largest covariance column, then one power step.
   let e = max(D.x, max(D.y, D.z));
   let j = D == h3(e);
   let re = h(1.0) / max(e, h(1e-4));
   var v = select(select(h3(K.y, K.x, D.z), h3(K.z, D.y, K.x), j.y), h3(D.x, K.z, K.y), j.x) * re;
-  v = (D * v + K.zxy * v.yzx + K.yzx * v.zxy) * re;
-  v = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
   v = (D * v + K.zxy * v.yzx + K.yzx * v.zxy) * re;
   let ax = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
   // Projections, in 1/16 of the unit range; the constant block has ax = 0.
@@ -159,16 +157,13 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
   let mv = vec3<f32>(m) * (255.0 / 16.0);
   let av = vec3<f32>(ax) * (255.0 / 16.0);
   // Candidate assignments (see header).
-  var f = trial(t0, t1, t2, t3, tmin, inv, mv, av, h(-0.07), h(3.38));
-  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, h(-0.43), h(3.07)));
-  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, h(0.91), h(3.29)));
-  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, h(-0.25), h(2.19)));
-  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, h(0.96), h(2.17)));
-  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, h(-0.02), h(0.98)));
+  var f = trial(t0, t1, t2, t3, tmin, inv, mv, av, h(-0.11), h(3.28));
+  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, h(0.95), h(3.15)));
+  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, h(-0.39), h(2.75)));
   // Every texel on level 1: a solid ⅔/⅓ mix at the mean.
   f = better(f, Fit(rounding(Normal(64.0 / 9.0, 32.0 / 9.0, 16.0 / 9.0, 0.0), mv, mv), h(0.0), h(1.0 / 3.0)));
-  // The winner: least squares per channel, end point 0 rounded both ways
-  // with end point 1 following.
+  // The winner: least squares per channel, end point 1 rounded given end
+  // point 0's rounding error.
   let l0 = levels(t0, f.k, f.o); let l1 = levels(t1, f.k, f.o);
   let l2 = levels(t2, f.k, f.o); let l3 = levels(t3, f.k, f.o);
   let sL = f32(bsum(l0, l1, l2, l3));
@@ -180,18 +175,8 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
   let e0 = mv - s * (sL * (1.0 / 16.0));
   let e1 = e0 + s * 3.0;
   let r = n.B / max(n.C, 0.1);
-  let qa = floor(saturate(e0 * (1.0 / 255.0)) * CMAX);
-  let qb = min(qa + 1.0, CMAX);
-  let xa = dec565(qa) - e0;
-  let xb = dec565(qb) - e0;
-  let pa = enc565(e1 - xa * r);
-  let pb = enc565(e1 - xb * r);
-  let ya = dec565(pa) - e1;
-  let yb = dec565(pb) - e1;
-  let ca = (xa * n.A + ya * (2.0 * n.B)) * xa + ya * ya * n.C;
-  let cb = (xb * n.A + yb * (2.0 * n.B)) * xb + yb * yb * n.C;
-  let q0 = select(qa, qb, cb < ca);
-  let q1 = select(pa, pb, cb < ca);
+  let q0 = enc565(e0);
+  let q1 = enc565(e1 - (dec565(q0) - e0) * r);
   // Nearest palette entry: the rounded position along the decoded line.
   let p0 = dec565(q0);
   let p1 = dec565(q1);

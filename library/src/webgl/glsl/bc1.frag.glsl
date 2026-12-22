@@ -122,13 +122,11 @@ void main() {
   // D·v + K.zxy·v.yzx + K.yzx·v.zxy.
   vec3 D = vec3(vrr, vgg, vbb) * nr;
   vec3 K = vec3(vgb, vrb, vrg) * nr;
-  // Principal axis: the largest covariance column, then two power steps.
+  // Principal axis: the largest covariance column, then one power step.
   float e = max(D.x, max(D.y, D.z));
   bvec3 j = equal(D, vec3(e));
   float re = 1.0 / max(e, 1e-4);
   vec3 v = (j.x ? vec3(D.x, K.z, K.y) : (j.y ? vec3(K.z, D.y, K.x) : vec3(K.y, K.x, D.z))) * re;
-  v = (D * v + K.zxy * v.yzx + K.yzx * v.zxy) * re;
-  v = v * inversesqrt(max(dot(v, v), 6.2e-5));
   v = (D * v + K.zxy * v.yzx + K.yzx * v.zxy) * re;
   vec3 ax = v * inversesqrt(max(dot(v, v), 6.2e-5));
   // Projections, in 1/16 of the unit range; the constant block has ax = 0.
@@ -141,16 +139,13 @@ void main() {
   vec3 mv = m * (255.0 / 16.0);
   vec3 av = ax * (255.0 / 16.0);
   // Candidate assignments (see header).
-  Fit f = trial(t0, t1, t2, t3, tmin, inv, mv, av, -0.07, 3.38);
-  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, -0.43, 3.07));
-  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, 0.91, 3.29));
-  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, -0.25, 2.19));
-  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, 0.96, 2.17));
-  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, -0.02, 0.98));
+  Fit f = trial(t0, t1, t2, t3, tmin, inv, mv, av, -0.11, 3.28);
+  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, 0.95, 3.15));
+  f = better(f, trial(t0, t1, t2, t3, tmin, inv, mv, av, -0.39, 2.75));
   // Every texel on level 1: a solid ⅔/⅓ mix at the mean.
   f = better(f, Fit(rounding(Normal(64.0 / 9.0, 32.0 / 9.0, 16.0 / 9.0, 0.0), mv, mv), 0.0, 1.0 / 3.0));
-  // The winner: least squares per channel, end point 0 rounded both ways
-  // with end point 1 following.
+  // The winner: least squares per channel, end point 1 rounded given end
+  // point 0's rounding error.
   vec4 l0 = levels(t0, f.k, f.o); vec4 l1 = levels(t1, f.k, f.o);
   vec4 l2 = levels(t2, f.k, f.o); vec4 l3 = levels(t3, f.k, f.o);
   float sL = bsum(l0, l1, l2, l3);
@@ -162,18 +157,8 @@ void main() {
   vec3 e0 = mv - s * (sL * (1.0 / 16.0));
   vec3 e1 = e0 + s * 3.0;
   float r = n.B / max(n.C, 0.1);
-  vec3 qa = floor(clamp(e0 * (1.0 / 255.0), 0.0, 1.0) * CMAX);
-  vec3 qb = min(qa + 1.0, CMAX);
-  vec3 xa = dec565(qa) - e0;
-  vec3 xb = dec565(qb) - e0;
-  vec3 pa = enc565(e1 - xa * r);
-  vec3 pb = enc565(e1 - xb * r);
-  vec3 ya = dec565(pa) - e1;
-  vec3 yb = dec565(pb) - e1;
-  vec3 ca = (xa * n.A + ya * (2.0 * n.B)) * xa + ya * ya * n.C;
-  vec3 cb = (xb * n.A + yb * (2.0 * n.B)) * xb + yb * yb * n.C;
-  vec3 q0 = mix(qa, qb, lessThan(cb, ca));
-  vec3 q1 = mix(pa, pb, lessThan(cb, ca));
+  vec3 q0 = enc565(e0);
+  vec3 q1 = enc565(e1 - (dec565(q0) - e0) * r);
   // Nearest palette entry: the rounded position along the decoded line.
   vec3 p0 = dec565(q0);
   vec3 p1 = dec565(q1);
