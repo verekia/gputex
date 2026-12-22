@@ -37,9 +37,12 @@
 //     48/49 (8 levels). 15/16 is measured: uniform data would give 8/9,
 //     but the refit follows clusters (8/9 cost 0.3 dB). The small additive
 //     charge pays for the coarser endpoints; it decides near-flat blocks.
-//   • AXIS. The largest column of C² (C²  minus the split channel's outer
-//     product when a channel is split) is two power iterations in one step.
-//     More iterations measured ±0.01 dB: the refit absorbs the rest.
+//   • AXIS. The largest column of C without the split channel, plus two
+//     power steps (one costs up to 0.04 dB, three gain nothing: the refit
+//     absorbs the rest). Every step is rescaled by the remaining channels'
+//     own variance — taking the axis from C² minus the split channel's outer
+//     product looks cheaper, but in f16 it cancels to noise when the split
+//     channel dominates.
 //   • REFIT, one dimension per plane. Project on the axis, assign levels
 //     over a slightly inset range (δ = 0.4), and regress the projections on
 //     the levels. Three moments give the end points; the vector solve of
@@ -255,11 +258,8 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
     let A = h2(vrg, vba) * nr;
     let B = h2(vrb, vga) * nr;
     let C = h2(vra, vgb) * nr;
-    // Its square, same layout.
+    // Diagonal of its square.
     let D2 = (D * D + A.xxyy * A.xxyy) + (B.xyxy * B.xyxy + C.xyyx * C.xyyx);
-    let A2 = A * (D.xz + D.yw) + (B.x * C.yx + B.y * C);
-    let B2 = B * (D.xy + D.zw) + (A.x * C.yx + A.y * C);
-    let C2 = C * (D.xy + D.wz) + (A.x * B.yx + A.y * B);
     // Plane decision (see header): lam = variance on the best single line,
     // lc[c] = on the best line with channel c removed.
     let T = D.x + D.y + D.z + D.w;
@@ -277,15 +277,17 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
     // one = one-hot mask of the split channel, 0 for a single plane.
     let one = select(h4(0.0), h4(1.0), vec4<bool>(dual) & (vec4<u32>(ch) == vec4<u32>(0u, 1u, 2u, 3u)));
     let rest = h4(1.0) - one;
-    // Axis of the remaining channels: the largest column of their squared
-    // covariance, C² minus the outer product of C's split column mc.
-    let mc = (D * one + A.xxyy * one.yxwz + B.xyxy * one.zwxy + C.xyyx * one.wzyx) * rest;
-    let E = (D2 - mc * mc) * rest;
-    let e = max(max(E.x, E.y), max(E.z, E.w));
-    let j = E == h4(e);
-    var v = select(select(select(h4(C2.x, B2.y, A2.y, D2.w), h4(B2.x, C2.y, D2.z, A2.y), j.z), h4(A2.x, D2.y, C2.y, B2.y), j.y), h4(D2.x, A2.x, B2.x, C2.x), j.x);
-    v = (v - mc * select(select(select(mc.w, mc.z, j.z), mc.y, j.y), mc.x, j.x)) * rest;
-    v = v * (h(1.0) / max(e, h(1e-3)));
+    // Axis of the remaining channels: their largest covariance column, then
+    // two power steps. All are rescaled by that channel's variance, which
+    // keeps a faint line next to a dominant split channel in f16's range.
+    let Dr = D * rest;
+    let e = max(max(Dr.x, Dr.y), max(Dr.z, Dr.w));
+    let j = Dr == h4(e);
+    let re = h(1.0) / max(e, h(1e-4));
+    var v = select(select(select(h4(C.x, B.y, A.y, D.w), h4(B.x, C.y, D.z, A.y), j.z), h4(A.x, D.y, C.y, B.y), j.y), h4(D.x, A.x, B.x, C.x), j.x) * rest * re;
+    v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
+    v = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
+    v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
     let ax = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
     // Plane coordinates (t = first plane, s = split channel), then the refit.
     let t0 = (dr0 * ax.x + dg0 * ax.y) + (db0 * ax.z + da0 * ax.w);

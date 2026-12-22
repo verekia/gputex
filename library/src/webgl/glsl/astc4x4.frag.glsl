@@ -190,11 +190,8 @@ void main() {
     vec2 A = vec2(vrg, vba) * nr;
     vec2 B = vec2(vrb, vga) * nr;
     vec2 C = vec2(vra, vgb) * nr;
-    // Its square, same layout.
+    // Diagonal of its square.
     vec4 D2 = (D * D + A.xxyy * A.xxyy) + (B.xyxy * B.xyxy + C.xyyx * C.xyyx);
-    vec2 A2 = A * (D.xz + D.yw) + (B.x * C.yx + B.y * C);
-    vec2 B2 = B * (D.xy + D.zw) + (A.x * C.yx + A.y * C);
-    vec2 C2 = C * (D.xy + D.wz) + (A.x * B.yx + A.y * B);
     // Plane decision (see header): lam = variance on the best single line,
     // lc[c] = on the best line with channel c removed.
     float T = D.x + D.y + D.z + D.w;
@@ -212,15 +209,17 @@ void main() {
     // one = one-hot mask of the split channel, 0 for a single plane.
     vec4 one = (dual ? vec4(equal(uvec4(ch), uvec4(0u, 1u, 2u, 3u))) : vec4(0.0));
     vec4 rest = vec4(1.0) - one;
-    // Axis of the remaining channels: the largest column of their squared
-    // covariance, C² minus the outer product of C's split column mc.
-    vec4 mc = (D * one + A.xxyy * one.yxwz + B.xyxy * one.zwxy + C.xyyx * one.wzyx) * rest;
-    vec4 E = (D2 - mc * mc) * rest;
-    float e = max(max(E.x, E.y), max(E.z, E.w));
-    bvec4 j = equal(E, vec4(e));
-    vec4 v = (j.x ? vec4(D2.x, A2.x, B2.x, C2.x) : (j.y ? vec4(A2.x, D2.y, C2.y, B2.y) : (j.z ? vec4(B2.x, C2.y, D2.z, A2.y) : vec4(C2.x, B2.y, A2.y, D2.w))));
-    v = (v - mc * (j.x ? mc.x : (j.y ? mc.y : (j.z ? mc.z : mc.w)))) * rest;
-    v = v * (1.0 / max(e, 1e-3));
+    // Axis of the remaining channels: their largest covariance column, then
+    // two power steps. All are rescaled by that channel's variance, which
+    // keeps a faint line next to a dominant split channel in f16's range.
+    vec4 Dr = D * rest;
+    float e = max(max(Dr.x, Dr.y), max(Dr.z, Dr.w));
+    bvec4 j = equal(Dr, vec4(e));
+    float re = 1.0 / max(e, 1e-4);
+    vec4 v = (j.x ? vec4(D.x, A.x, B.x, C.x) : (j.y ? vec4(A.x, D.y, C.y, B.y) : (j.z ? vec4(B.x, C.y, D.z, A.y) : vec4(C.x, B.y, A.y, D.w)))) * rest * re;
+    v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
+    v = v * inversesqrt(max(dot(v, v), 6.2e-5));
+    v = ((D * v + A.xxyy * v.yxwz) + (B.xyxy * v.zwxy + C.xyyx * v.wzyx)) * rest * re;
     vec4 ax = v * inversesqrt(max(dot(v, v), 6.2e-5));
     // Plane coordinates (t = first plane, s = split channel), then the refit.
     vec4 t0 = (dr0 * ax.x + dg0 * ax.y) + (db0 * ax.z + da0 * ax.w);

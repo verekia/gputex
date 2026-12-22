@@ -20,6 +20,10 @@ import { TextureFormat, WebGPUFeature } from '../TextureFormat.js'
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyProto = any
 
+// The f16 and f32 modules are one text apart from the header comment and the
+// `h` type aliases, which precede `struct Params`.
+const moduleBody = (src: string): string => src.slice(src.indexOf('struct Params'))
+
 describe('BC1Encoder metadata', () => {
   it('declares its required feature and formats', () => {
     expect(BC1Encoder.requiredFeature).toBe(WebGPUFeature.BC)
@@ -184,9 +188,14 @@ describe('BC7Encoder', () => {
     expect(src).toContain('@compute')
     expect(src).toContain('@workgroup_size')
     // Sanity: the shader exposes the BC7-specific helpers by name.
-    expect(src).toContain('compact3')
+    expect(src).toContain('fn refit')
     expect(src).toMatch(/Mode 6/i)
     expect(src).toMatch(/Mode 4/i)
+  })
+
+  it('keeps the f16 and f32 modules textually identical below the header', () => {
+    const view: AnyProto = Object.create(BC7Encoder.prototype)
+    expect(moduleBody(view.wgslSourceFastF16())).toBe(moduleBody(view.wgslSource()))
   })
 })
 
@@ -241,10 +250,8 @@ describe('ASTC4x4Encoder', () => {
       expect(src).toContain(head)
   })
 
-  it('keeps the f16 and f32 modules textually in step', () => {
+  it('keeps the f16 and f32 modules textually identical below the header', () => {
     const view: AnyProto = Object.create(ASTC4x4Encoder.prototype)
-    // Same text apart from the header comment and the `h` aliases.
-    const body = (src: string): string => src.slice(src.indexOf('struct Params'))
-    expect(body(view.wgslSourceFastF16())).toBe(body(view.wgslSource()))
+    expect(moduleBody(view.wgslSourceFastF16())).toBe(moduleBody(view.wgslSource()))
   })
 })

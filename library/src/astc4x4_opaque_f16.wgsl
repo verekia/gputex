@@ -228,9 +228,8 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
     // D·v + K.zxy·v.yzx + K.yzx·v.zxy.
     let D = h3(vrr, vgg, vbb) * nr;
     let K = h3(vgb, vrb, vrg) * nr;
-    // Its square, same layout.
+    // Diagonal of its square.
     let D2 = D * D + K.zxy * K.zxy + K.yzx * K.yzx;
-    let K2 = K * (D.yxx + D.zzy) + K.yxx * K.zzy;
     // Plane decision (general kernel's header): lam = variance on the best
     // single line, lc[c] = on the best line with channel c removed (exact).
     let T = D.x + D.y + D.z;
@@ -246,15 +245,17 @@ fn encode(@builtin(global_invocation_id) gid_raw: vec3<u32>) {
     // one = one-hot mask of the split channel, 0 for a single plane.
     let one = select(h3(0.0), h3(1.0), vec3<bool>(dual) & (vec3<u32>(ch) == vec3<u32>(0u, 1u, 2u)));
     let rest = h3(1.0) - one;
-    // Axis of the remaining channels: the largest column of their squared
-    // covariance, C² minus the outer product of C's split column mc.
-    let mc = (D * one + K.zxy * one.yzx + K.yzx * one.zxy) * rest;
-    let E = (D2 - mc * mc) * rest;
-    let e = max(E.x, max(E.y, E.z));
-    let j = E == h3(e);
-    var v = select(select(h3(K2.y, K2.x, D2.z), h3(K2.z, D2.y, K2.x), j.y), h3(D2.x, K2.z, K2.y), j.x);
-    v = (v - mc * select(select(mc.z, mc.y, j.y), mc.x, j.x)) * rest;
-    v = v * (h(1.0) / max(e, h(1e-3)));
+    // Axis of the remaining channels: their largest covariance column, then
+    // two power steps. All are rescaled by that channel's variance, which
+    // keeps a faint line next to a dominant split channel in f16's range.
+    let Dr = D * rest;
+    let e = max(Dr.x, max(Dr.y, Dr.z));
+    let j = Dr == h3(e);
+    let re = h(1.0) / max(e, h(1e-4));
+    var v = select(select(h3(K.y, K.x, D.z), h3(K.z, D.y, K.x), j.y), h3(D.x, K.z, K.y), j.x) * rest * re;
+    v = (D * v + K.zxy * v.yzx + K.yzx * v.zxy) * rest * re;
+    v = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
+    v = (D * v + K.zxy * v.yzx + K.yzx * v.zxy) * rest * re;
     let ax = v * inverseSqrt(max(dot(v, v), h(6.2e-5)));
     // Plane coordinates (t = first plane, s = split channel), then the refit.
     let t0 = dr0 * ax.x + dg0 * ax.y + db0 * ax.z;
